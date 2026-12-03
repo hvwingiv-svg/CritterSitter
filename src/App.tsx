@@ -81,14 +81,44 @@ type ScreenId =
   | 'share'
   | 'sitter-view';
 
-type AccordionSection =
+type PetCardSectionKey =
   | 'feeding'
   | 'meds'
   | 'walks'
   | 'quirks'
   | 'vet'
-  | 'vaccines'
-  | null;
+  | 'vaccines';
+
+type AccordionSection = PetCardSectionKey | null;
+
+function isPetCardSectionFilled(
+  pet: PetProfile,
+  section: PetCardSectionKey
+): boolean {
+  switch (section) {
+    case 'feeding':
+      return Boolean(pet.feeding.trim());
+    case 'meds':
+      return Boolean(pet.meds.trim());
+    case 'walks':
+      return Boolean(pet.walks.trim());
+    case 'quirks':
+      return Boolean(pet.quirks.trim());
+    case 'vet':
+      return Boolean(
+        pet.vetName.trim() ||
+          pet.vetPhone.trim() ||
+          pet.erHospital.trim() ||
+          pet.ownerPhone.trim() ||
+          pet.chipNumber.trim() ||
+          pet.backupContactName.trim() ||
+          pet.backupContactPhone.trim() ||
+          pet.emergencyAuth.trim()
+      );
+    case 'vaccines':
+      return pet.vaccines.length > 0;
+  }
+}
 
 const SCREEN_LABELS: Record<ScreenId, string> = {
   'role-select': 'Welcome',
@@ -588,8 +618,39 @@ export default function App() {
     Array<{ circle: CircleSlot; slotIndex: number }>
   >([]);
 
-  // Edit Card screen: Feeding section open by default, others collapsed
-  const [openSection, setOpenSection] = useState<AccordionSection>('feeding');
+  // Edit Card screen: filled sections stay expanded; unfilled sections stay collapsed unless actively being edited
+  const [editingSection, setEditingSection] = useState<AccordionSection>(null);
+  const [manuallyCollapsedSections, setManuallyCollapsedSections] = useState<
+    Partial<Record<PetCardSectionKey, boolean>>
+  >({});
+
+  useEffect(() => {
+    setEditingSection(null);
+    setManuallyCollapsedSections({});
+  }, [activeCircleId, currentScreen]);
+
+  const isSectionExpanded = (section: PetCardSectionKey): boolean => {
+    if (isPetCardSectionFilled(currentPet, section)) {
+      return !manuallyCollapsedSections[section];
+    }
+    return editingSection === section;
+  };
+
+  const toggleSection = (section: PetCardSectionKey) => {
+    if (isPetCardSectionFilled(currentPet, section)) {
+      const currentlyOpen = !manuallyCollapsedSections[section];
+      setManuallyCollapsedSections((prev) => ({
+        ...prev,
+        [section]: currentlyOpen,
+      }));
+      setEditingSection((prev) => (prev === section ? null : prev));
+    } else {
+      setManuallyCollapsedSections((prev) =>
+        prev[section] ? { ...prev, [section]: false } : prev
+      );
+      setEditingSection((prev) => (prev === section ? null : section));
+    }
+  };
   const [expandedSitterPets, setExpandedSitterPets] = useState<
     Record<string, boolean>
   >({});
@@ -1199,7 +1260,8 @@ export default function App() {
         ? prev.selectedSlots
         : [index],
     }));
-    setOpenSection('feeding');
+    setEditingSection(null);
+    setManuallyCollapsedSections({});
     navigateToScreen(alreadyAdded ? 'pet-cards' : 'name-photo', 1);
   };
 
@@ -1697,25 +1759,30 @@ export default function App() {
   circleLayoutMapRef.current = circleLayoutMap;
 
   // Bottom Back-Only Navigation Bar (never allows skipping forward)
-  const renderBottomNavArrows = () => {
-    if (!canGoBack) return null;
+  const renderBottomNavArrows = (rightAction?: React.ReactNode) => {
+    if (!canGoBack && !rightAction) return null;
     const prevLabel = prevScreenLabel();
 
     return (
       <div className="no-print pt-3.5 mt-3 border-t border-slate-200/80 flex items-center justify-between gap-2 shrink-0">
-        <motion.button
-          type="button"
-          whileTap={{ scale: 0.92 }}
-          whileHover={{ scale: 1.03 }}
-          transition={{ type: 'spring', stiffness: 450, damping: 22 }}
-          onClick={handleGoBack}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-slate-200/80 hover:bg-slate-300/80 text-slate-800 text-xs font-medium transition-colors cursor-pointer"
-        >
-          <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate max-w-[140px]">
-            {prevLabel || 'Back'}
-          </span>
-        </motion.button>
+        {canGoBack ? (
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.92 }}
+            whileHover={{ scale: 1.03 }}
+            transition={{ type: 'spring', stiffness: 450, damping: 22 }}
+            onClick={handleGoBack}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-slate-200/80 hover:bg-slate-300/80 text-slate-800 text-xs font-medium transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate max-w-[140px]">
+              {prevLabel || 'Back'}
+            </span>
+          </motion.button>
+        ) : (
+          <div />
+        )}
+        {rightAction}
       </div>
     );
   };
@@ -2836,15 +2903,11 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* 1. Feeding section (OPEN BY DEFAULT) */}
+                  {/* 1. Feeding */}
                   <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
                     <button
                       type="button"
-                      onClick={() =>
-                        setOpenSection(
-                          openSection === 'feeding' ? null : 'feeding'
-                        )
-                      }
+                      onClick={() => toggleSection('feeding')}
                       className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer"
                     >
                       <span className="text-xs font-semibold text-slate-900">
@@ -2852,7 +2915,7 @@ export default function App() {
                       </span>
                       <motion.span
                         animate={{
-                          rotate: openSection === 'feeding' ? 180 : 0,
+                          rotate: isSectionExpanded('feeding') ? 180 : 0,
                         }}
                         transition={dropdownSpringTransition}
                       >
@@ -2860,7 +2923,7 @@ export default function App() {
                       </motion.span>
                     </button>
                     <AnimatePresence initial={false}>
-                      {openSection === 'feeding' && (
+                      {isSectionExpanded('feeding') && (
                         <motion.div
                           key="feeding-body"
                           initial={{ height: 0, opacity: 0, y: -6 }}
@@ -2869,7 +2932,10 @@ export default function App() {
                           transition={dropdownSpringTransition}
                           className="overflow-hidden"
                         >
-                          <div className="px-4 pb-3.5">
+                          <div
+                            className="px-4 pb-3.5"
+                            onFocus={() => setEditingSection('feeding')}
+                          >
                             <textarea
                               rows={3}
                               enterKeyHint="done"
@@ -2893,23 +2959,23 @@ export default function App() {
                   <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
                     <button
                       type="button"
-                      onClick={() =>
-                        setOpenSection(openSection === 'meds' ? null : 'meds')
-                      }
+                      onClick={() => toggleSection('meds')}
                       className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer"
                     >
                       <span className="text-xs font-semibold text-slate-900">
                         Meds
                       </span>
                       <motion.span
-                        animate={{ rotate: openSection === 'meds' ? 180 : 0 }}
+                        animate={{
+                          rotate: isSectionExpanded('meds') ? 180 : 0,
+                        }}
                         transition={dropdownSpringTransition}
                       >
                         <ChevronDown className="w-4 h-4 text-slate-400" />
                       </motion.span>
                     </button>
                     <AnimatePresence initial={false}>
-                      {openSection === 'meds' && (
+                      {isSectionExpanded('meds') && (
                         <motion.div
                           key="meds-body"
                           initial={{ height: 0, opacity: 0, y: -6 }}
@@ -2918,7 +2984,10 @@ export default function App() {
                           transition={dropdownSpringTransition}
                           className="overflow-hidden"
                         >
-                          <div className="px-4 pb-3.5">
+                          <div
+                            className="px-4 pb-3.5"
+                            onFocus={() => setEditingSection('meds')}
+                          >
                             <textarea
                               rows={2}
                               enterKeyHint="done"
@@ -2942,23 +3011,23 @@ export default function App() {
                   <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
                     <button
                       type="button"
-                      onClick={() =>
-                        setOpenSection(openSection === 'walks' ? null : 'walks')
-                      }
+                      onClick={() => toggleSection('walks')}
                       className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer"
                     >
                       <span className="text-xs font-semibold text-slate-900">
                         Walks
                       </span>
                       <motion.span
-                        animate={{ rotate: openSection === 'walks' ? 180 : 0 }}
+                        animate={{
+                          rotate: isSectionExpanded('walks') ? 180 : 0,
+                        }}
                         transition={dropdownSpringTransition}
                       >
                         <ChevronDown className="w-4 h-4 text-slate-400" />
                       </motion.span>
                     </button>
                     <AnimatePresence initial={false}>
-                      {openSection === 'walks' && (
+                      {isSectionExpanded('walks') && (
                         <motion.div
                           key="walks-body"
                           initial={{ height: 0, opacity: 0, y: -6 }}
@@ -2967,7 +3036,10 @@ export default function App() {
                           transition={dropdownSpringTransition}
                           className="overflow-hidden"
                         >
-                          <div className="px-4 pb-3.5">
+                          <div
+                            className="px-4 pb-3.5"
+                            onFocus={() => setEditingSection('walks')}
+                          >
                             <textarea
                               rows={2}
                               enterKeyHint="done"
@@ -2991,11 +3063,7 @@ export default function App() {
                   <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
                     <button
                       type="button"
-                      onClick={() =>
-                        setOpenSection(
-                          openSection === 'quirks' ? null : 'quirks'
-                        )
-                      }
+                      onClick={() => toggleSection('quirks')}
                       className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer"
                     >
                       <span className="text-xs font-semibold text-slate-900">
@@ -3003,7 +3071,7 @@ export default function App() {
                       </span>
                       <motion.span
                         animate={{
-                          rotate: openSection === 'quirks' ? 180 : 0,
+                          rotate: isSectionExpanded('quirks') ? 180 : 0,
                         }}
                         transition={dropdownSpringTransition}
                       >
@@ -3011,7 +3079,7 @@ export default function App() {
                       </motion.span>
                     </button>
                     <AnimatePresence initial={false}>
-                      {openSection === 'quirks' && (
+                      {isSectionExpanded('quirks') && (
                         <motion.div
                           key="quirks-body"
                           initial={{ height: 0, opacity: 0, y: -6 }}
@@ -3020,7 +3088,10 @@ export default function App() {
                           transition={dropdownSpringTransition}
                           className="overflow-hidden"
                         >
-                          <div className="px-4 pb-3.5">
+                          <div
+                            className="px-4 pb-3.5"
+                            onFocus={() => setEditingSection('quirks')}
+                          >
                             <textarea
                               rows={2}
                               enterKeyHint="done"
@@ -3044,23 +3115,23 @@ export default function App() {
                   <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
                     <button
                       type="button"
-                      onClick={() =>
-                        setOpenSection(openSection === 'vet' ? null : 'vet')
-                      }
+                      onClick={() => toggleSection('vet')}
                       className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer"
                     >
                       <span className="text-xs font-semibold text-slate-900">
                         Vet &amp; Emergency Info
                       </span>
                       <motion.span
-                        animate={{ rotate: openSection === 'vet' ? 180 : 0 }}
+                        animate={{
+                          rotate: isSectionExpanded('vet') ? 180 : 0,
+                        }}
                         transition={dropdownSpringTransition}
                       >
                         <ChevronDown className="w-4 h-4 text-slate-400" />
                       </motion.span>
                     </button>
                     <AnimatePresence initial={false}>
-                      {openSection === 'vet' && (
+                      {isSectionExpanded('vet') && (
                         <motion.div
                           key="vet-body"
                           initial={{ height: 0, opacity: 0, y: -6 }}
@@ -3069,7 +3140,10 @@ export default function App() {
                           transition={dropdownSpringTransition}
                           className="overflow-hidden"
                         >
-                          <div className="px-4 pb-3.5 space-y-2">
+                          <div
+                            className="px-4 pb-3.5 space-y-2"
+                            onFocus={() => setEditingSection('vet')}
+                          >
                             {(() => {
                               const donorPet = filledPets.find(
                                 (p) =>
@@ -3247,11 +3321,7 @@ export default function App() {
                   <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
                     <button
                       type="button"
-                      onClick={() =>
-                        setOpenSection(
-                          openSection === 'vaccines' ? null : 'vaccines'
-                        )
-                      }
+                      onClick={() => toggleSection('vaccines')}
                       className="w-full px-4 py-3 flex items-center justify-between text-left cursor-pointer"
                     >
                       <span className="text-xs font-semibold text-slate-900">
@@ -3259,7 +3329,7 @@ export default function App() {
                       </span>
                       <motion.span
                         animate={{
-                          rotate: openSection === 'vaccines' ? 180 : 0,
+                          rotate: isSectionExpanded('vaccines') ? 180 : 0,
                         }}
                         transition={dropdownSpringTransition}
                       >
@@ -3267,7 +3337,7 @@ export default function App() {
                       </motion.span>
                     </button>
                     <AnimatePresence initial={false}>
-                      {openSection === 'vaccines' && (
+                      {isSectionExpanded('vaccines') && (
                         <motion.div
                           key="vaccines-body"
                           initial={{ height: 0, opacity: 0, y: -6 }}
@@ -3276,7 +3346,10 @@ export default function App() {
                           transition={dropdownSpringTransition}
                           className="overflow-hidden"
                         >
-                          <div className="px-4 pb-3.5 space-y-2.5">
+                          <div
+                            className="px-4 pb-3.5 space-y-2.5"
+                            onFocus={() => setEditingSection('vaccines')}
+                          >
                             {currentPet.vaccines.length === 0 ? (
                               <p className="text-xs text-slate-500">
                                 Tap &ldquo;+ Add vaccine&rdquo; below to track vaccine expiration dates.
@@ -3712,7 +3785,19 @@ export default function App() {
                   </div>
                 </div>
 
-                {renderBottomNavArrows()}
+                {renderBottomNavArrows(
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.92 }}
+                    whileHover={{ scale: 1.03 }}
+                    transition={{ type: 'spring', stiffness: 450, damping: 22 }}
+                    onClick={handleGoBack}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0d5c46] hover:bg-[#0a4836] text-white text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                    <span>Done</span>
+                  </motion.button>
+                )}
               </div>
             )}
 

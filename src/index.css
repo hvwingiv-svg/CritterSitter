@@ -161,7 +161,7 @@ html.dark .border-slate-100,
 html.dark .border-slate-200,
 html.dark .border-slate-200\/80,
 html.dark .border-slate-300,
-html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+html.dark .divide-slate-100 > * {
   border-color: #2b3833;
 }
 
