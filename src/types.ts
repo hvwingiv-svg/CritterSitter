@@ -1,4 +1,4 @@
-export type WeightUnit = 'lbs' | 'oz';
+export type WeightUnit = 'kg';
 
 export type SexStatus =
   | ''
@@ -23,18 +23,11 @@ export function getNextSexStatus(current: SexStatus): SexStatus {
 
 export function formatWeightWithKg(
   weightVal: string,
-  unit: WeightUnit = 'lbs'
+  _unit: WeightUnit = 'kg'
 ): string {
   const trimmed = weightVal.trim();
   if (!trimmed) return '';
-  const numeric = parseFloat(trimmed.replace(/[^0-9.]/g, ''));
-  if (!Number.isFinite(numeric) || numeric <= 0) {
-    return `${trimmed} ${unit}`;
-  }
-  const kg = unit === 'oz' ? numeric * 0.02834952 : numeric * 0.45359237;
-  const kgFormatted =
-    kg < 1 ? kg.toFixed(2).replace(/\.?0+$/, '') : kg.toFixed(1).replace(/\.0$/, '');
-  return `${trimmed} ${unit} (${kgFormatted} kg)`;
+  return `${trimmed} kg`;
 }
 
 /**
@@ -167,7 +160,7 @@ export function createEmptyPet(slotIndex: number): PetProfile {
     breed: '',
     sexStatus: '',
     weightLbs: '',
-    weightUnit: 'lbs',
+    weightUnit: 'kg',
     photoUrl: '',
     chipNumber: '',
     ownerPhone: '',
@@ -239,7 +232,7 @@ export function sanitizePetProfile(raw: unknown, fallbackSlot = 0): PetProfile {
       typeof p.slotIndex === 'number' &&
       Number.isInteger(p.slotIndex) &&
       p.slotIndex >= 0 &&
-      p.slotIndex < 5
+      p.slotIndex < 10
         ? p.slotIndex
         : fallbackSlot,
     name: cleanText(p.name, 100),
@@ -247,7 +240,7 @@ export function sanitizePetProfile(raw: unknown, fallbackSlot = 0): PetProfile {
     breed: cleanText(p.breed, 100),
     sexStatus: VALID_SEX_STATUSES.includes(rawSex) ? rawSex : '',
     weightLbs: cleanText(p.weightLbs, 40),
-    weightUnit: p.weightUnit === 'oz' ? 'oz' : 'lbs',
+    weightUnit: 'kg',
     photoUrl: sanitizePhotoUrl(p.photoUrl),
     chipNumber: cleanText(p.chipNumber, 80),
     ownerPhone: cleanText(p.ownerPhone, 60),
@@ -298,7 +291,7 @@ export function sanitizePetProfile(raw: unknown, fallbackSlot = 0): PetProfile {
         id: cleanText(w.id, 60) || `w-${wIdx}`,
         date: cleanText(w.date, 30),
         weightLbs: cleanText(w.weightLbs, 40),
-        weightUnit: w.weightUnit === 'oz' ? 'oz' : 'lbs',
+        weightUnit: 'kg',
       };
     }),
   };
@@ -310,7 +303,7 @@ export function sanitizeSnapshot(raw: unknown): SharedSnapshot | null {
   if (!Array.isArray(obj.pets) || obj.pets.length === 0) return null;
 
   const pets = obj.pets
-    .slice(0, 5)
+    .slice(0, 10)
     .map((item, idx) => sanitizePetProfile(item, idx));
   const incRaw =
     obj.included && typeof obj.included === 'object'
@@ -431,7 +424,7 @@ export function exportCardAsImage(pets: PetProfile[], included: IncludedSections
       .filter(Boolean)
       .join(' · ');
     const weightPart = pet.weightLbs
-      ? `, ${formatWeightWithKg(pet.weightLbs, pet.weightUnit || 'lbs')}`
+      ? `, ${formatWeightWithKg(pet.weightLbs, 'kg')}`
       : '';
     const headerLine = `${pet.name || 'Pet'}${subtitle || weightPart ? ` · ${subtitle}${weightPart}` : ''}`;
     ctx.fillText(headerLine, 48, y);

@@ -1,0 +1,228 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Strict 6-character Critter Code ID guard (prevents ID poisoning)
+    function isValidCode(code) {
+      return code is string
+        && code.size() == 6
+        && code.matches('^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$');
+    }
+
+    // Strict 256-bit hex secret token guard
+    function isValidSecretToken(token) {
+      return token is string
+        && token.size() == 64
+        && token.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidPrevSecretToken(token) {
+      return token is string
+        && (token.size() == 0 || (token.size() == 64 && token.matches('^[a-f0-9]{64}$')));
+    }
+
+    function isValidIncluded(inc) {
+      return inc is map
+        && inc.keys().hasAll([
+          'feeding',
+          'meds',
+          'walks',
+          'quirks',
+          'vet',
+          'emergencyAuth',
+          'vaccines'
+        ])
+        && inc.keys().hasOnly([
+          'feeding',
+          'meds',
+          'walks',
+          'quirks',
+          'vet',
+          'emergencyAuth',
+          'vaccines'
+        ])
+        && inc.feeding is bool
+        && inc.meds is bool
+        && inc.walks is bool
+        && inc.quirks is bool
+        && inc.vet is bool
+        && inc.emergencyAuth is bool
+        && inc.vaccines is bool;
+    }
+
+    function isValidPetItem(p) {
+      return p is map
+        && p.keys().hasAll(['slotIndex', 'name'])
+        && p.keys().hasOnly([
+          'slotIndex',
+          'name',
+          'age',
+          'breed',
+          'sexStatus',
+          'weightLbs',
+          'weightUnit',
+          'photoUrl',
+          'chipNumber',
+          'ownerPhone',
+          'backupContactName',
+          'backupContactPhone',
+          'lastSeenLocation',
+          'lastSeenLat',
+          'lastSeenLng',
+          'doNotChase',
+          'feeding',
+          'meds',
+          'walks',
+          'quirks',
+          'vetName',
+          'vetPhone',
+          'erHospital',
+          'emergencyAuth',
+          'vaccines',
+          'weightHistory'
+        ])
+        && p.slotIndex is int
+        && p.slotIndex >= 0
+        && p.slotIndex < 10
+        && p.name is string
+        && p.name.size() <= 100
+        && (!('age' in p) || (p.age is string && p.age.size() <= 60))
+        && (!('breed' in p) || (p.breed is string && p.breed.size() <= 100))
+        && (!('sexStatus' in p) || (p.sexStatus is string && p.sexStatus.size() <= 20))
+        && (!('weightLbs' in p) || (p.weightLbs is string && p.weightLbs.size() <= 40))
+        && (!('weightUnit' in p) || (p.weightUnit is string && p.weightUnit.size() <= 10))
+        && (!('photoUrl' in p) || (p.photoUrl is string && p.photoUrl.size() <= 350000))
+        && (!('chipNumber' in p) || (p.chipNumber is string && p.chipNumber.size() <= 80))
+        && (!('ownerPhone' in p) || (p.ownerPhone is string && p.ownerPhone.size() <= 60))
+        && (!('backupContactName' in p) || (p.backupContactName is string && p.backupContactName.size() <= 120))
+        && (!('backupContactPhone' in p) || (p.backupContactPhone is string && p.backupContactPhone.size() <= 60))
+        && (!('lastSeenLocation' in p) || (p.lastSeenLocation is string && p.lastSeenLocation.size() <= 200))
+        && (!('lastSeenLat' in p) || p.lastSeenLat == null || (p.lastSeenLat is number && p.lastSeenLat >= -90 && p.lastSeenLat <= 90))
+        && (!('lastSeenLng' in p) || p.lastSeenLng == null || (p.lastSeenLng is number && p.lastSeenLng >= -180 && p.lastSeenLng <= 180))
+        && (!('doNotChase' in p) || p.doNotChase is bool)
+        && (!('feeding' in p) || (p.feeding is string && p.feeding.size() <= 2000))
+        && (!('meds' in p) || (p.meds is string && p.meds.size() <= 2000))
+        && (!('walks' in p) || (p.walks is string && p.walks.size() <= 2000))
+        && (!('quirks' in p) || (p.quirks is string && p.quirks.size() <= 2000))
+        && (!('vetName' in p) || (p.vetName is string && p.vetName.size() <= 120))
+        && (!('vetPhone' in p) || (p.vetPhone is string && p.vetPhone.size() <= 60))
+        && (!('erHospital' in p) || (p.erHospital is string && p.erHospital.size() <= 200))
+        && (!('emergencyAuth' in p) || (p.emergencyAuth is string && p.emergencyAuth.size() <= 2000))
+        && (!('vaccines' in p) || (p.vaccines is list && p.vaccines.size() <= 50))
+        && (!('weightHistory' in p) || (p.weightHistory is list && p.weightHistory.size() <= 50));
+    }
+
+    function isValidSnapshot(snap, revoked) {
+      return snap is map
+        && snap.keys().hasAll(['pets', 'included'])
+        && snap.keys().hasOnly(['pets', 'included'])
+        && isValidIncluded(snap.included)
+        && snap.pets is list
+        && snap.pets.size() <= 10
+        && (
+          (revoked == true && snap.pets.size() == 0)
+          || (revoked == false && snap.pets.size() >= 1 && isValidPetItem(snap.pets[0]))
+        );
+    }
+
+    function isValidSitterCode(data, code) {
+      return data is map
+        && data.keys().hasAll(['code', 'snapshot', 'revoked', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'snapshot', 'revoked', 'createdAt', 'updatedAt'])
+        && data.code == code
+        && data.revoked is bool
+        && isValidSnapshot(data.snapshot, data.revoked)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSitterCodeLock(data, code) {
+      return data is map
+        && data.keys().hasAll(['code', 'secretToken', 'prevSecretToken', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'secretToken', 'prevSecretToken', 'createdAt', 'updatedAt'])
+        && data.code == code
+        && isValidSecretToken(data.secretToken)
+        && isValidPrevSecretToken(data.prevSecretToken)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Shared pet cards keyed by 6-character Critter Code (zero sign-in)
+    match /sitterCodes/{code} {
+      // Exact-code single-document read only; listing/scraping is strictly forbidden
+      allow get: if isValidCode(code);
+      allow list: if false;
+
+      // Create must atomically create its companion unreadable lock document
+      allow create: if isValidCode(code)
+        && isValidSitterCode(incoming(), code)
+        && incoming().revoked == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/sitterCodeLocks/$(code));
+
+      // Action-based updates: only allowed while not revoked, and ONLY when the
+      // caller proves ownership by rotating sitterCodeLocks/{code} in the same atomic batch
+      allow update: if isValidCode(code)
+        && isValidSitterCode(incoming(), code)
+        && existing().revoked == false
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Update shared pet card snapshot
+          (incoming().revoked == false
+            && incoming().diff(existing()).affectedKeys().hasOnly(['snapshot', 'updatedAt']))
+          ||
+          // Action 2: Revoke & wipe card when rotating to a new Critter Code
+          (incoming().revoked == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['snapshot', 'revoked', 'updatedAt']))
+        )
+        && getAfter(/databases/$(database)/documents/sitterCodeLocks/$(code)).data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // Unreadable capability lock documents (enforces owner-only writes without sign-in)
+    match /sitterCodeLocks/{code} {
+      allow get: if false;
+      allow list: if false;
+
+      allow create: if isValidCode(code)
+        && isValidSitterCodeLock(incoming(), code)
+        && incoming().prevSecretToken == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/sitterCodes/$(code));
+
+      // Caller must present existing secretToken as prevSecretToken and rotate to a new secretToken
+      allow update: if isValidCode(code)
+        && isValidSitterCodeLock(incoming(), code)
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().prevSecretToken == existing().secretToken
+        && incoming().secretToken != existing().secretToken
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'secretToken',
+          'prevSecretToken',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+  }
+}

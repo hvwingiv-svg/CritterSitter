@@ -40,7 +40,7 @@ function sanitizeSnapshot(raw: unknown): {
   const obj = raw as Record<string, unknown>;
   if (!Array.isArray(obj.pets) || obj.pets.length === 0) return null;
 
-  const pets = obj.pets.slice(0, 5).map((item, idx) => {
+  const pets = obj.pets.slice(0, 10).map((item, idx) => {
     const p =
       item && typeof item === 'object'
         ? (item as Record<string, unknown>)
@@ -58,7 +58,7 @@ function sanitizeSnapshot(raw: unknown): {
         typeof p.slotIndex === 'number' &&
         Number.isInteger(p.slotIndex) &&
         p.slotIndex >= 0 &&
-        p.slotIndex < 5
+        p.slotIndex < 10
           ? p.slotIndex
           : idx,
       name: cleanStr(p.name, 100),
@@ -66,7 +66,7 @@ function sanitizeSnapshot(raw: unknown): {
       breed: cleanStr(p.breed, 100),
       sexStatus: validSexStatuses.includes(rawSex) ? rawSex : '',
       weightLbs: cleanStr(p.weightLbs, 40),
-      weightUnit: p.weightUnit === 'oz' ? 'oz' : 'lbs',
+      weightUnit: 'kg',
       photoUrl: cleanPhotoUrl(p.photoUrl),
       chipNumber: cleanStr(p.chipNumber, 80),
       ownerPhone: cleanStr(p.ownerPhone, 60),
@@ -117,7 +117,7 @@ function sanitizeSnapshot(raw: unknown): {
           id: cleanStr(w.id, 60) || `w-${wIdx}`,
           date: cleanStr(w.date, 30),
           weightLbs: cleanStr(w.weightLbs, 40),
-          weightUnit: w.weightUnit === 'oz' ? 'oz' : 'lbs',
+          weightUnit: 'kg',
         };
       }),
     };

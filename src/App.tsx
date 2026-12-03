@@ -48,14 +48,18 @@ import {
   SexStatus,
   ShareConfig,
   SharedSnapshot,
-  WeightUnit,
 } from './types';
 import { CrossStreetMapPicker } from './components/CrossStreetMapPicker';
+import {
+  loadCritterCodeFromFirestore,
+  saveCritterCodeToFirestore,
+} from './firebase';
 
 const STORAGE_KEY = 'pet_care_card_circles_v3';
 const ACTIVE_CIRCLE_STORAGE_KEY = 'pet_care_card_active_circle_v1';
 const SITTER_AUTH_STORAGE_KEY = 'pet_care_card_sitter_auth_v1';
 const SITTER_CACHE_STORAGE_KEY = 'pet_care_card_cached_sitter_v1';
+const THEME_STORAGE_KEY = 'crittersitter_theme_v1';
 
 function isPetAlreadyAdded(pet: PetProfile | null | undefined): boolean {
   return Boolean(pet?.name?.trim()) || Boolean(pet?.photoUrl);
@@ -88,7 +92,7 @@ type AccordionSection =
 
 const SCREEN_LABELS: Record<ScreenId, string> = {
   'role-select': 'Welcome',
-  'sitter-import': 'Enter sitter code',
+  'sitter-import': 'Enter Critter Code',
   start: 'The Paw',
   'name-photo': 'Pet name & picture',
   'pet-cards': 'Pet cards',
@@ -96,18 +100,6 @@ const SCREEN_LABELS: Record<ScreenId, string> = {
   'lost-flyer': 'Lost pet flyer',
   share: 'Share',
   'sitter-view': 'What the sitter sees',
-};
-
-const NEXT_DEFAULT_SCREEN: Record<ScreenId, ScreenId | null> = {
-  'role-select': 'start',
-  'sitter-import': 'sitter-view',
-  start: 'name-photo',
-  'name-photo': 'pet-cards',
-  'pet-cards': 'share',
-  'vet-visit': 'share',
-  'lost-flyer': 'share',
-  share: 'sitter-view',
-  'sitter-view': null,
 };
 
 const PREV_DEFAULT_SCREEN: Record<ScreenId, ScreenId | null> = {
@@ -122,7 +114,9 @@ const PREV_DEFAULT_SCREEN: Record<ScreenId, ScreenId | null> = {
   'sitter-view': 'share',
 };
 
-// Always start Page 1 with 5 circles on load
+const MAX_PAW_CIRCLES = 10;
+
+// Start fresh users with 5 circles, and preserve 1..10 saved circles from localStorage
 function createInitialCircles(): CircleSlot[] {
   const defaultFive: CircleSlot[] = [
     { id: 'circle-0', pet: null },
@@ -135,15 +129,13 @@ function createInitialCircles(): CircleSlot[] {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed)) {
-        return defaultFive.map((slot, idx) => ({
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.slice(0, MAX_PAW_CIRCLES).map((item, idx) => ({
           id:
-            typeof parsed[idx]?.id === 'string' && parsed[idx].id.length <= 64
-              ? parsed[idx].id
-              : slot.id,
-          pet: parsed[idx]?.pet
-            ? sanitizePetProfile(parsed[idx].pet, idx)
-            : null,
+            typeof item?.id === 'string' && item.id.length <= 64
+              ? item.id
+              : `circle-${idx}`,
+          pet: item?.pet ? sanitizePetProfile(item.pet, idx) : null,
         }));
       }
     }
@@ -156,42 +148,204 @@ function createInitialCircles(): CircleSlot[] {
 interface PawPosition {
   x: number;
   y: number;
+  sizePx: number;
   isMainPad: boolean;
 }
 
-// Paw-print layout: Index 0 is the large bottom palm pad; Indices 1..4 are the upper toe beans
-function getPawPositions(count: number): PawPosition[] {
+// Guarantees no two circles can ever overlap by at least `minGap` pixels edge-to-edge.
+function enforceMinCircleSeparation(
+  rawPositions: PawPosition[],
+  minGap: number
+): PawPosition[] {
+  const result = rawPositions.map((p) => ({ ...p }));
+  for (let pass = 0; pass < 8; pass++) {
+    let adjusted = false;
+    for (let i = 0; i < result.length; i++) {
+      for (let j = i + 1; j < result.length; j++) {
+        const a = result[i];
+        const b = result[j];
+        const minDist = (a.sizePx + b.sizePx) / 2 + minGap;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < minDist) {
+          const push = (minDist - dist) / 2 + 0.25;
+          const ux = dist > 0.001 ? dx / dist : 1;
+          const uy = dist > 0.001 ? dy / dist : 0;
+          a.x = Math.round((a.x - ux * push) * 10) / 10;
+          a.y = Math.round((a.y - uy * push) * 10) / 10;
+          b.x = Math.round((b.x + ux * push) * 10) / 10;
+          b.y = Math.round((b.y + uy * push) * 10) / 10;
+          adjusted = true;
+        }
+      }
+    }
+    if (!adjusted) break;
+  }
+  return result;
+}
+
+// Paw-print layout supporting 1..10 circles:
+// - 1..5: 1 large palm pad (152px) + up to 4 toe circles (80px)
+// - 6..10: progressively splits the palm pad (2x90px) and then each toe
+//          (50px upper/outer + 58px lower/inner, ~15% larger) into closely nestled
+//          non-overlapping pairs so the overall silhouette stays a coherent paw.
+// - When isWiggling is true, circles spread outward so delete & camera
+//   badges never overlap neighboring circles or badges.
+function getPawPositions(count: number, isWiggling = false): PawPosition[] {
   if (count <= 0) return [];
+  const minGap = isWiggling ? 18 : 2;
   if (count === 1) {
-    return [{ x: 0, y: 24, isMainPad: true }];
+    return [{ x: 0, y: 24, sizePx: 152, isMainPad: true }];
   }
-  const mainPad: PawPosition = { x: 0, y: 84, isMainPad: true };
-  const toeCount = count - 1;
-  if (toeCount === 1) {
-    return [mainPad, { x: 0, y: -88, isMainPad: false }];
+  const mainPad: PawPosition = {
+    x: 0,
+    y: isWiggling ? 92 : 84,
+    sizePx: 152,
+    isMainPad: true,
+  };
+  if (count === 2) {
+    return enforceMinCircleSeparation(
+      [mainPad, { x: 0, y: -88, sizePx: 80, isMainPad: false }],
+      minGap
+    );
   }
-  if (toeCount === 2) {
-    return [
-      mainPad,
-      { x: -58, y: -82, isMainPad: false },
-      { x: 58, y: -82, isMainPad: false },
+  if (count === 3) {
+    return enforceMinCircleSeparation(
+      [
+        mainPad,
+        { x: isWiggling ? -64 : -58, y: -82, sizePx: 80, isMainPad: false },
+        { x: isWiggling ? 64 : 58, y: -82, sizePx: 80, isMainPad: false },
+      ],
+      minGap
+    );
+  }
+  if (count === 4) {
+    return enforceMinCircleSeparation(
+      [
+        mainPad,
+        { x: isWiggling ? -102 : -94, y: -48, sizePx: 80, isMainPad: false },
+        { x: 0, y: isWiggling ? -104 : -96, sizePx: 80, isMainPad: false },
+        { x: isWiggling ? 102 : 94, y: -48, sizePx: 80, isMainPad: false },
+      ],
+      minGap
+    );
+  }
+  if (count === 5) {
+    if (isWiggling) {
+      return enforceMinCircleSeparation(
+        [
+          mainPad,
+          { x: -124, y: -18, sizePx: 80, isMainPad: false },
+          { x: -52, y: -104, sizePx: 80, isMainPad: false },
+          { x: 52, y: -104, sizePx: 80, isMainPad: false },
+          { x: 124, y: -18, sizePx: 80, isMainPad: false },
+        ],
+        minGap
+      );
+    }
+    return enforceMinCircleSeparation(
+      [
+        mainPad,
+        { x: -116, y: -20, sizePx: 80, isMainPad: false },
+        { x: -42, y: -96, sizePx: 80, isMainPad: false },
+        { x: 42, y: -96, sizePx: 80, isMainPad: false },
+        { x: 116, y: -20, sizePx: 80, isMainPad: false },
+      ],
+      minGap
+    );
+  }
+
+  const splitMidLeft = count >= 7;
+  const splitMidRight = count >= 8;
+  const splitFarLeft = count >= 9;
+  const splitFarRight = count >= 10;
+
+  if (isWiggling) {
+    const spreadPositions: PawPosition[] = [
+      // Index 0: Palm left half (spread for badge clearance)
+      { x: -64, y: 94, sizePx: 90, isMainPad: true },
+      // Index 1: Far-left toe (upper/outer half when split)
+      splitFarLeft
+        ? { x: -136, y: -64, sizePx: 50, isMainPad: false }
+        : { x: -124, y: -18, sizePx: 80, isMainPad: false },
+      // Index 2: Mid-left toe (upper/outer half when split)
+      splitMidLeft
+        ? { x: -52, y: -142, sizePx: 50, isMainPad: false }
+        : { x: -52, y: -104, sizePx: 80, isMainPad: false },
+      // Index 3: Mid-right toe (upper/outer half when split)
+      splitMidRight
+        ? { x: 52, y: -142, sizePx: 50, isMainPad: false }
+        : { x: 52, y: -104, sizePx: 80, isMainPad: false },
+      // Index 4: Far-right toe (upper/outer half when split)
+      splitFarRight
+        ? { x: 136, y: -64, sizePx: 50, isMainPad: false }
+        : { x: 124, y: -18, sizePx: 80, isMainPad: false },
+      // Index 5: Palm right half (spread for badge clearance)
+      { x: 64, y: 94, sizePx: 90, isMainPad: true },
     ];
+
+    if (splitMidLeft) {
+      // Index 6: Mid-left lower/inner toe (~15% larger than upper 50px)
+      spreadPositions.push({ x: -42, y: -62, sizePx: 58, isMainPad: false });
+    }
+    if (splitMidRight) {
+      // Index 7: Mid-right lower/inner toe (~15% larger than upper 50px)
+      spreadPositions.push({ x: 42, y: -62, sizePx: 58, isMainPad: false });
+    }
+    if (splitFarLeft) {
+      // Index 8: Far-left lower/inner toe (~15% larger than upper 50px)
+      spreadPositions.push({ x: -114, y: 14, sizePx: 58, isMainPad: false });
+    }
+    if (splitFarRight) {
+      // Index 9: Far-right lower/inner toe (~15% larger than upper 50px)
+      spreadPositions.push({ x: 114, y: 14, sizePx: 58, isMainPad: false });
+    }
+
+    return enforceMinCircleSeparation(spreadPositions, minGap);
   }
-  if (toeCount === 3) {
-    return [
-      mainPad,
-      { x: -94, y: -48, isMainPad: false },
-      { x: 0, y: -96, isMainPad: false },
-      { x: 94, y: -48, isMainPad: false },
-    ];
-  }
-  return [
-    mainPad,
-    { x: -116, y: -20, isMainPad: false },
-    { x: -42, y: -96, isMainPad: false },
-    { x: 42, y: -96, isMainPad: false },
-    { x: 116, y: -20, isMainPad: false },
+
+  const positions: PawPosition[] = [
+    // Index 0: Palm left half (closely nestled with index 5, 2px edge clearance)
+    { x: -46, y: 86, sizePx: 90, isMainPad: true },
+    // Index 1: Far-left toe (single or upper/outer half when count >= 9)
+    splitFarLeft
+      ? { x: -132, y: -46, sizePx: 50, isMainPad: false }
+      : { x: -116, y: -20, sizePx: 80, isMainPad: false },
+    // Index 2: Mid-left toe (single or upper/outer half when count >= 7)
+    splitMidLeft
+      ? { x: -50, y: -126, sizePx: 50, isMainPad: false }
+      : { x: -42, y: -96, sizePx: 80, isMainPad: false },
+    // Index 3: Mid-right toe (single or upper/outer half when count >= 8)
+    splitMidRight
+      ? { x: 50, y: -126, sizePx: 50, isMainPad: false }
+      : { x: 42, y: -96, sizePx: 80, isMainPad: false },
+    // Index 4: Far-right toe (single or upper/outer half when count >= 10)
+    splitFarRight
+      ? { x: 132, y: -46, sizePx: 50, isMainPad: false }
+      : { x: 116, y: -20, sizePx: 80, isMainPad: false },
+    // Index 5: Palm right half (closely nestled with index 0, 2px edge clearance)
+    { x: 46, y: 86, sizePx: 90, isMainPad: true },
   ];
+
+  if (splitMidLeft) {
+    // Index 6: Mid-left lower/inner toe (~15% larger than upper 50px)
+    positions.push({ x: -38, y: -70, sizePx: 58, isMainPad: false });
+  }
+  if (splitMidRight) {
+    // Index 7: Mid-right lower/inner toe (~15% larger than upper 50px)
+    positions.push({ x: 38, y: -70, sizePx: 58, isMainPad: false });
+  }
+  if (splitFarLeft) {
+    // Index 8: Far-left lower/inner toe (~15% larger than upper 50px)
+    positions.push({ x: -104, y: 4, sizePx: 58, isMainPad: false });
+  }
+  if (splitFarRight) {
+    // Index 9: Far-right lower/inner toe (~15% larger than upper 50px)
+    positions.push({ x: 104, y: 4, sizePx: 58, isMainPad: false });
+  }
+
+  return enforceMinCircleSeparation(positions, minGap);
 }
 
 const pageSlideVariants = {
@@ -303,13 +457,6 @@ export default function App() {
   const currentPet: PetProfile =
     activeCircle?.pet ?? createEmptyPet(activeIndex);
 
-  const getFallbackNextScreen = (screen: ScreenId): ScreenId | null => {
-    if (screen === 'start' && isPetAlreadyAdded(currentPet)) {
-      return 'pet-cards';
-    }
-    return NEXT_DEFAULT_SCREEN[screen];
-  };
-
   const getFallbackPrevScreen = (screen: ScreenId): ScreenId | null => {
     if (screen === 'pet-cards' && isPetAlreadyAdded(currentPet)) {
       return 'start';
@@ -320,24 +467,12 @@ export default function App() {
   const canGoBack =
     navState.index > 0 || getFallbackPrevScreen(currentScreen) !== null;
 
-  const canGoForward =
-    navState.index < navState.history.length - 1 ||
-    getFallbackNextScreen(currentScreen) !== null;
-
   const prevScreenLabel = (): string => {
     if (navState.index > 0) {
       return SCREEN_LABELS[navState.history[navState.index - 1]];
     }
     const fallbackPrev = getFallbackPrevScreen(currentScreen);
     return fallbackPrev ? SCREEN_LABELS[fallbackPrev] : '';
-  };
-
-  const nextScreenLabel = (): string => {
-    if (navState.index < navState.history.length - 1) {
-      return SCREEN_LABELS[navState.history[navState.index + 1]];
-    }
-    const fallbackNext = getFallbackNextScreen(currentScreen);
-    return fallbackNext ? SCREEN_LABELS[fallbackNext] : '';
   };
 
   const handleGoBack = () => {
@@ -356,26 +491,6 @@ export default function App() {
         history: [fallbackPrev, ...prev.history],
         index: 0,
         direction: -1,
-      };
-    });
-  };
-
-  const handleGoForward = () => {
-    setNavState((prev) => {
-      if (prev.index < prev.history.length - 1) {
-        return {
-          ...prev,
-          index: prev.index + 1,
-          direction: 1,
-        };
-      }
-      const cur = prev.history[prev.index];
-      const fallbackNext = getFallbackNextScreen(cur);
-      if (!fallbackNext) return prev;
-      return {
-        history: [...prev.history, fallbackNext],
-        index: prev.index + 1,
-        direction: 1,
       };
     });
   };
@@ -411,11 +526,9 @@ export default function App() {
     const dy = e.clientY - swipeStartRef.current.y;
     swipeStartRef.current = null;
 
-    // Require clear horizontal 1-finger swipe
+    // Require clear horizontal 1-finger swipe right to go back (never skip forward)
     if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-      if (dx < 0 && canGoForward) {
-        handleGoForward();
-      } else if (dx > 0 && canGoBack) {
+      if (dx > 0 && canGoBack) {
         handleGoBack();
       }
     }
@@ -425,20 +538,55 @@ export default function App() {
   const [isWiggling, setIsWiggling] = useState(false);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
+  const ignoreNextStageClickRef = useRef(false);
+  const pawStageRef = useRef<HTMLDivElement | null>(null);
   const [draggingCircleId, setDraggingCircleId] = useState<string | null>(null);
-  const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({
-    x: 0,
-    y: 0,
-  });
+  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   const dragStateRef = useRef<{
     id: string;
     pointerId: number;
     startClientX: number;
     startClientY: number;
-    originX: number;
-    originY: number;
+    initialOriginX: number;
+    initialOriginY: number;
     hasMoved: boolean;
+    lastSwapAt: number;
   } | null>(null);
+  const circlesRef = useRef<CircleSlot[]>(circles);
+  circlesRef.current = circles;
+  const circleLayoutMapRef = useRef<Map<string, PawPosition>>(new Map());
+
+  // Wiggle & drag-reorder state for Household pets grid on Pet cards screen
+  const HOUSEHOLD_COLS = 5;
+  const HOUSEHOLD_CIRCLE_STEP = 58;
+  const householdStepX = isWiggling ? 62 : HOUSEHOLD_CIRCLE_STEP;
+  const householdStepY = isWiggling ? 64 : HOUSEHOLD_CIRCLE_STEP;
+  const householdStepRef = useRef({ x: householdStepX, y: householdStepY });
+  householdStepRef.current = { x: householdStepX, y: householdStepY };
+  const householdRowRef = useRef<HTMLDivElement | null>(null);
+  const householdLongPressTimerRef = useRef<number | null>(null);
+  const householdLongPressTriggeredRef = useRef(false);
+  const ignoreNextHouseholdClickRef = useRef(false);
+  const [draggingHouseholdId, setDraggingHouseholdId] = useState<string | null>(
+    null
+  );
+  const [householdDragPos, setHouseholdDragPos] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const householdDragStateRef = useRef<{
+    id: string;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    initialOriginX: number;
+    initialOriginY: number;
+    hasMoved: boolean;
+    lastSwapAt: number;
+  } | null>(null);
+  const filledCircleSlotsRef = useRef<
+    Array<{ circle: CircleSlot; slotIndex: number }>
+  >([]);
 
   // Edit Card screen: Feeding section open by default, others collapsed
   const [openSection, setOpenSection] = useState<AccordionSection>('feeding');
@@ -446,6 +594,32 @@ export default function App() {
     Record<string, boolean>
   >({});
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === 'dark';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDarkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', isDarkMode ? '#0f1412' : '#f7f8f7');
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, isDarkMode ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
+  }, [isDarkMode]);
 
   useEffect(() => {
     const handleQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -556,15 +730,18 @@ export default function App() {
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
       }
+      if (householdLongPressTimerRef.current !== null) {
+        window.clearTimeout(householdLongPressTimerRef.current);
+      }
     };
   }, []);
 
-  // Battery optimization: stop wiggle animation when leaving the Start screen
+  // Battery optimization: stop wiggle animation and clear drags when switching screens
   useEffect(() => {
-    if (currentScreen !== 'start' && isWiggling) {
-      setIsWiggling(false);
-    }
-  }, [currentScreen, isWiggling]);
+    setIsWiggling(false);
+    cleanupActiveDrag();
+    cleanupHouseholdDrag();
+  }, [currentScreen]);
 
   // Battery optimization: immediately release camera hardware & pause animations when app is backgrounded or screen locks
   useEffect(() => {
@@ -576,6 +753,10 @@ export default function App() {
         if (longPressTimerRef.current !== null) {
           window.clearTimeout(longPressTimerRef.current);
           longPressTimerRef.current = null;
+        }
+        if (householdLongPressTimerRef.current !== null) {
+          window.clearTimeout(householdLongPressTimerRef.current);
+          householdLongPressTimerRef.current = null;
         }
       }
     };
@@ -763,21 +944,20 @@ export default function App() {
       (async () => {
         setIsLoadingSitterCode(true);
         try {
-          const res = await fetch(`/api/cards/${encodeURIComponent(cleanCode)}`);
-          if (res.ok) {
-            const data = (await res.json()) as {
-              code: string;
-              snapshot: unknown;
-            };
-            const cleanSnapshot = sanitizeSnapshot(data?.snapshot);
-            if (cleanSnapshot) {
-              saveSitterCache(cleanCode, cleanSnapshot);
-              setSharedSnapshot(cleanSnapshot);
-              navigateToScreen('sitter-view', 1);
-            }
+          const cleanSnapshot = await loadCritterCodeFromFirestore(cleanCode);
+          if (cleanSnapshot) {
+            saveSitterCache(cleanCode, cleanSnapshot);
+            setSharedSnapshot(cleanSnapshot);
+            navigateToScreen('sitter-view', 1);
+          } else if (cachedSitterCard && cachedSitterCard.code === cleanCode) {
+            setSharedSnapshot(cachedSitterCard.snapshot);
+            navigateToScreen('sitter-view', 1);
           }
         } catch {
-          // ignore network error on deep link
+          if (cachedSitterCard && cachedSitterCard.code === cleanCode) {
+            setSharedSnapshot(cachedSitterCard.snapshot);
+            navigateToScreen('sitter-view', 1);
+          }
         } finally {
           setIsLoadingSitterCode(false);
         }
@@ -813,43 +993,101 @@ export default function App() {
     }
   };
 
+  const cleanupActiveDrag = () => {
+    clearLongPressTimer();
+    const st = dragStateRef.current;
+    if (st && pawStageRef.current) {
+      try {
+        if (pawStageRef.current.hasPointerCapture(st.pointerId)) {
+          pawStageRef.current.releasePointerCapture(st.pointerId);
+        }
+      } catch {
+        // ignore pointer capture release errors
+      }
+    }
+    dragStateRef.current = null;
+    setDraggingCircleId(null);
+    setDragPos(null);
+  };
+
+  const clearHouseholdLongPressTimer = () => {
+    if (householdLongPressTimerRef.current !== null) {
+      window.clearTimeout(householdLongPressTimerRef.current);
+      householdLongPressTimerRef.current = null;
+    }
+  };
+
+  const cleanupHouseholdDrag = () => {
+    clearHouseholdLongPressTimer();
+    const st = householdDragStateRef.current;
+    if (st && householdRowRef.current) {
+      try {
+        if (householdRowRef.current.hasPointerCapture(st.pointerId)) {
+          householdRowRef.current.releasePointerCapture(st.pointerId);
+        }
+      } catch {
+        // ignore pointer capture release errors
+      }
+    }
+    householdDragStateRef.current = null;
+    setDraggingHouseholdId(null);
+    setHouseholdDragPos(null);
+  };
+
+  useEffect(() => {
+    const onBlur = () => {
+      cleanupActiveDrag();
+      cleanupHouseholdDrag();
+    };
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      cleanupActiveDrag();
+      cleanupHouseholdDrag();
+    };
+  }, []);
+
   const handleCirclePointerDown = (
     e: React.PointerEvent<HTMLButtonElement>,
     circle: CircleSlot,
     pos: PawPosition
   ) => {
     e.stopPropagation();
-    clearLongPressTimer();
+    cleanupActiveDrag();
     longPressTriggeredRef.current = false;
+
     try {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      pawStageRef.current?.setPointerCapture(e.pointerId);
     } catch {
       // ignore pointer capture errors
     }
+
     dragStateRef.current = {
       id: circle.id,
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      originX: pos.x,
-      originY: pos.y,
+      initialOriginX: pos.x,
+      initialOriginY: pos.y,
       hasMoved: false,
+      lastSwapAt: 0,
     };
-    setDragOffset({ x: 0, y: 0 });
+
     longPressTimerRef.current = window.setTimeout(() => {
       longPressTriggeredRef.current = true;
       setIsWiggling(true);
     }, 420);
   };
 
-  const handleCirclePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+  const handlePawStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const st = dragStateRef.current;
     if (!st || st.pointerId !== e.pointerId) return;
+
     const dx = e.clientX - st.startClientX;
     const dy = e.clientY - st.startClientY;
     const dist = Math.hypot(dx, dy);
 
-    if (!st.hasMoved && dist > 7) {
+    if (!st.hasMoved && dist > 12) {
       st.hasMoved = true;
       clearLongPressTimer();
       setDraggingCircleId(st.id);
@@ -857,42 +1095,34 @@ export default function App() {
 
     if (!st.hasMoved) return;
 
-    const curX = st.originX + dx;
-    const curY = st.originY + dy;
+    const curX = st.initialOriginX + dx;
+    const curY = st.initialOriginY + dy;
+    setDragPos({ x: curX, y: curY });
 
-    // Check if pointer is close enough to another circle slot to swap positions live
+    const now = Date.now();
+    if (now - st.lastSwapAt < 160) return;
+
+    const latestCircles = circlesRef.current;
+    const latestMap = circleLayoutMapRef.current;
     let swapTargetId: string | null = null;
-    let swapTargetPos: PawPosition | null = null;
-    for (const other of circles) {
+    let closestDist = Infinity;
+
+    for (const other of latestCircles) {
       if (other.id === st.id) continue;
-      const otherPos = circleLayoutMap.get(other.id);
+      const otherPos = latestMap.get(other.id);
       if (!otherPos) continue;
-      const threshold = otherPos.isMainPad ? 68 : 46;
-      if (Math.hypot(curX - otherPos.x, curY - otherPos.y) < threshold) {
+      const threshold = Math.max(22, Math.round(otherPos.sizePx * 0.44));
+      const d = Math.hypot(curX - otherPos.x, curY - otherPos.y);
+      if (d < threshold && d < closestDist) {
+        closestDist = d;
         swapTargetId = other.id;
-        swapTargetPos = otherPos;
-        break;
       }
     }
 
-    if (swapTargetId && swapTargetPos) {
+    if (swapTargetId) {
+      st.lastSwapAt = now;
       const draggedId = st.id;
       const targetId = swapTargetId;
-      // Re-anchor drag origin to the newly claimed slot so the circle stays under the finger
-      st.startClientX = e.clientX - (curX - swapTargetPos.x);
-      st.startClientY = e.clientY - (curY - swapTargetPos.y);
-      st.originX = swapTargetPos.x;
-      st.originY = swapTargetPos.y;
-      setDragOffset({
-        x: curX - swapTargetPos.x,
-        y: curY - swapTargetPos.y,
-      });
-
-      if (targetId === mainPadCircleId) {
-        setActiveCircleId(draggedId);
-      } else if (draggedId === mainPadCircleId) {
-        setActiveCircleId(targetId);
-      }
 
       setCircles((prev) => {
         const idxA = prev.findIndex((c) => c.id === draggedId);
@@ -907,38 +1137,49 @@ export default function App() {
           pet: c.pet ? { ...c.pet, slotIndex: idx } : null,
         }));
       });
-    } else {
-      setDragOffset({ x: dx, y: dy });
     }
   };
 
-  const handleCirclePointerUpOrLeave = (
-    e: React.PointerEvent<HTMLButtonElement>
-  ) => {
-    clearLongPressTimer();
+  const handlePawStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     const st = dragStateRef.current;
-    if (st && st.pointerId === e.pointerId) {
-      try {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-      } catch {
-        // ignore pointer capture release errors
-      }
-      if (st.hasMoved) {
-        longPressTriggeredRef.current = true;
-      }
-      dragStateRef.current = null;
-      setDraggingCircleId(null);
-      setDragOffset({ x: 0, y: 0 });
+    if (!st || st.pointerId !== e.pointerId) return;
+
+    const didMove = st.hasMoved;
+    const didLongPress = longPressTriggeredRef.current;
+    const tappedCircleId = st.id;
+
+    longPressTriggeredRef.current = false;
+    cleanupActiveDrag();
+
+    if (didMove || didLongPress) {
+      ignoreNextStageClickRef.current = true;
+      window.setTimeout(() => {
+        ignoreNextStageClickRef.current = false;
+      }, 250);
+      return;
     }
+
+    const latestCircles = circlesRef.current;
+    const tappedIdx = latestCircles.findIndex((c) => c.id === tappedCircleId);
+    if (tappedIdx !== -1) {
+      ignoreNextStageClickRef.current = true;
+      window.setTimeout(() => {
+        ignoreNextStageClickRef.current = false;
+      }, 250);
+      handleCircleClick(latestCircles[tappedIdx], tappedIdx);
+    }
+  };
+
+  const handlePawStagePointerCancel = (
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    const st = dragStateRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    longPressTriggeredRef.current = false;
+    cleanupActiveDrag();
   };
 
   const handleCircleClick = (circle: CircleSlot, index: number) => {
-    if (longPressTriggeredRef.current) {
-      longPressTriggeredRef.current = false;
-      return;
-    }
     if (isWiggling) {
       setIsWiggling(false);
       return;
@@ -962,12 +1203,153 @@ export default function App() {
     navigateToScreen(alreadyAdded ? 'pet-cards' : 'name-photo', 1);
   };
 
+  const handleHouseholdCirclePointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    circleId: string,
+    slotX: number,
+    slotY: number
+  ) => {
+    e.stopPropagation();
+    cleanupHouseholdDrag();
+    householdLongPressTriggeredRef.current = false;
+
+    try {
+      householdRowRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture errors
+    }
+
+    householdDragStateRef.current = {
+      id: circleId,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      initialOriginX: slotX,
+      initialOriginY: slotY,
+      hasMoved: false,
+      lastSwapAt: 0,
+    };
+
+    householdLongPressTimerRef.current = window.setTimeout(() => {
+      householdLongPressTriggeredRef.current = true;
+      setIsWiggling(true);
+    }, 420);
+  };
+
+  const handleHouseholdRowPointerMove = (
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    const st = householdDragStateRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - st.startClientX;
+    const dy = e.clientY - st.startClientY;
+    const dist = Math.hypot(dx, dy);
+
+    if (!st.hasMoved && dist > 12) {
+      st.hasMoved = true;
+      clearHouseholdLongPressTimer();
+      setDraggingHouseholdId(st.id);
+    }
+
+    if (!st.hasMoved) return;
+
+    const curX = st.initialOriginX + dx;
+    const curY = st.initialOriginY + dy;
+    setHouseholdDragPos({ x: curX, y: curY });
+
+    const now = Date.now();
+    if (now - st.lastSwapAt < 160) return;
+
+    const latestFilled = filledCircleSlotsRef.current;
+    let swapTargetId: string | null = null;
+    let closestDist = Infinity;
+
+    const { x: stepX, y: stepY } = householdStepRef.current;
+    latestFilled.forEach((entry, idx) => {
+      if (entry.circle.id === st.id) return;
+      const otherX = (idx % HOUSEHOLD_COLS) * stepX;
+      const otherY = Math.floor(idx / HOUSEHOLD_COLS) * stepY;
+      const d = Math.hypot(curX - otherX, curY - otherY);
+      if (d < 30 && d < closestDist) {
+        closestDist = d;
+        swapTargetId = entry.circle.id;
+      }
+    });
+
+    if (swapTargetId) {
+      st.lastSwapAt = now;
+      const draggedId = st.id;
+      const targetId = swapTargetId;
+
+      setCircles((prev) => {
+        const idxA = prev.findIndex((c) => c.id === draggedId);
+        const idxB = prev.findIndex((c) => c.id === targetId);
+        if (idxA === -1 || idxB === -1) return prev;
+        const next = [...prev];
+        const temp = next[idxA];
+        next[idxA] = next[idxB];
+        next[idxB] = temp;
+        return next.map((c, idx) => ({
+          ...c,
+          pet: c.pet ? { ...c.pet, slotIndex: idx } : null,
+        }));
+      });
+    }
+  };
+
+  const handleHouseholdRowPointerUp = (
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    const st = householdDragStateRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+
+    const didMove = st.hasMoved;
+    const didLongPress = householdLongPressTriggeredRef.current;
+    const tappedCircleId = st.id;
+
+    householdLongPressTriggeredRef.current = false;
+    cleanupHouseholdDrag();
+
+    if (didMove || didLongPress) {
+      ignoreNextHouseholdClickRef.current = true;
+      window.setTimeout(() => {
+        ignoreNextHouseholdClickRef.current = false;
+      }, 250);
+      return;
+    }
+
+    ignoreNextHouseholdClickRef.current = true;
+    window.setTimeout(() => {
+      ignoreNextHouseholdClickRef.current = false;
+    }, 250);
+
+    if (isWiggling) {
+      setIsWiggling(false);
+      return;
+    }
+
+    setActiveCircleId(tappedCircleId);
+  };
+
+  const handleHouseholdRowPointerCancel = (
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    const st = householdDragStateRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    householdLongPressTriggeredRef.current = false;
+    cleanupHouseholdDrag();
+  };
+
   const handleDeleteCircle = (e: React.MouseEvent, idToDelete: string) => {
     e.stopPropagation();
+    cleanupActiveDrag();
+    cleanupHouseholdDrag();
     setCircles((prev) => {
       const next = prev.filter((c) => c.id !== idToDelete);
       if (next.length > 0 && activeCircleId === idToDelete) {
-        setActiveCircleId(next[0].id);
+        const nextFilled = next.find((c) => isPetAlreadyAdded(c.pet));
+        setActiveCircleId(nextFilled ? nextFilled.id : next[0].id);
       }
       return next.map((c, idx) => ({
         ...c,
@@ -978,8 +1360,9 @@ export default function App() {
 
   const handleAddCircleBack = (e: React.MouseEvent) => {
     e.stopPropagation();
+    cleanupActiveDrag();
     setCircles((prev) => {
-      if (prev.length >= 5) return prev;
+      if (prev.length >= MAX_PAW_CIRCLES) return prev;
       const newCircle: CircleSlot = {
         id: `circle-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         pet: null,
@@ -1042,22 +1425,33 @@ export default function App() {
     });
   };
 
-  const filledPets: PetProfile[] = useMemo(
+  const filledCircleSlots = useMemo(
     () =>
       circles
-        .map((c, idx) => (c.pet ? { ...c.pet, slotIndex: idx } : null))
+        .map((circle, slotIndex) => ({ circle, slotIndex }))
         .filter(
-          (p): p is PetProfile =>
-            p !== null &&
-            (Boolean(p.name.trim()) ||
-              Boolean(p.photoUrl) ||
-              Boolean(p.feeding.trim()) ||
-              Boolean(p.meds.trim()) ||
-              Boolean(p.walks.trim()) ||
-              Boolean(p.quirks.trim()) ||
-              Boolean(p.vetName.trim()))
+          ({ circle }) =>
+            circle.pet !== null &&
+            (Boolean(circle.pet.name.trim()) ||
+              Boolean(circle.pet.photoUrl) ||
+              Boolean(circle.pet.feeding.trim()) ||
+              Boolean(circle.pet.meds.trim()) ||
+              Boolean(circle.pet.walks.trim()) ||
+              Boolean(circle.pet.quirks.trim()) ||
+              Boolean(circle.pet.vetName.trim()))
         ),
     [circles]
+  );
+
+  filledCircleSlotsRef.current = filledCircleSlots;
+
+  const filledPets: PetProfile[] = useMemo(
+    () =>
+      filledCircleSlots.map(({ circle, slotIndex }) => ({
+        ...circle.pet!,
+        slotIndex,
+      })),
+    [filledCircleSlots]
   );
 
   const activeSharedPets: PetProfile[] = useMemo(() => {
@@ -1083,32 +1477,46 @@ export default function App() {
         pets: activeSharedPets,
         included: shareConfig.included,
       };
-      const res = await fetch('/api/cards', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          snapshot,
-          code: generatedCode || undefined,
-          editToken: generatedEditToken || undefined,
-          rotate: rotate || undefined,
-        }),
-      });
-      if (!res.ok) throw new Error('Failed to generate sitter code');
-      const data = (await res.json()) as {
-        code: string;
-        editToken?: string;
-      };
-      setGeneratedCode(data.code);
-      if (data.editToken) {
-        setGeneratedEditToken(data.editToken);
-        try {
-          localStorage.setItem(
-            SITTER_AUTH_STORAGE_KEY,
-            JSON.stringify({ code: data.code, editToken: data.editToken })
-          );
-        } catch {
-          // ignore storage errors
+      let storedPendingToken = '';
+      try {
+        const rawAuth = localStorage.getItem(SITTER_AUTH_STORAGE_KEY);
+        if (rawAuth) {
+          const parsedAuth = JSON.parse(rawAuth);
+          if (typeof parsedAuth?.pendingToken === 'string') {
+            storedPendingToken = parsedAuth.pendingToken;
+          }
         }
+      } catch {
+        // ignore storage errors
+      }
+
+      const data = await saveCritterCodeToFirestore({
+        snapshot,
+        existingCode: generatedCode || undefined,
+        editToken: generatedEditToken || undefined,
+        pendingToken: storedPendingToken || undefined,
+        rotate,
+        onBeforeCommit: ({ code, editToken, pendingToken }) => {
+          try {
+            localStorage.setItem(
+              SITTER_AUTH_STORAGE_KEY,
+              JSON.stringify({ code, editToken, pendingToken })
+            );
+          } catch {
+            // ignore storage errors
+          }
+        },
+      });
+
+      setGeneratedCode(data.code);
+      setGeneratedEditToken(data.editToken);
+      try {
+        localStorage.setItem(
+          SITTER_AUTH_STORAGE_KEY,
+          JSON.stringify({ code: data.code, editToken: data.editToken })
+        );
+      } catch {
+        // ignore storage errors
       }
 
       try {
@@ -1118,8 +1526,8 @@ export default function App() {
       } catch {
         // ignore clipboard errors
       }
-    } catch {
-      // ignore network error
+    } catch (err) {
+      console.error('Failed to save Critter Code:', err);
     } finally {
       setIsGeneratingCode(false);
       setIsRotatingCode(false);
@@ -1170,16 +1578,23 @@ export default function App() {
           setBackupStatusMessage('That backup could not be opened.');
           return;
         }
-        const restored: CircleSlot[] = [0, 1, 2, 3, 4].map((idx) => {
-          const item = rawList[idx];
-          return {
-            id:
-              typeof item?.id === 'string' && item.id.length <= 64
-                ? item.id
-                : `circle-${idx}`,
-            pet: item?.pet ? sanitizePetProfile(item.pet, idx) : null,
-          };
-        });
+        const restoredCount = Math.min(
+          MAX_PAW_CIRCLES,
+          Math.max(5, rawList.length)
+        );
+        const restored: CircleSlot[] = Array.from(
+          { length: restoredCount },
+          (_, idx) => {
+            const item = rawList[idx];
+            return {
+              id:
+                typeof item?.id === 'string' && item.id.length <= 64
+                  ? item.id
+                  : `circle-${idx}`,
+              pet: item?.pet ? sanitizePetProfile(item.pet, idx) : null,
+            };
+          }
+        );
         setCircles(restored);
         if (restored[0]?.id) setActiveCircleId(restored[0].id);
         setBackupStatusMessage('Your pets have been brought back!');
@@ -1198,8 +1613,8 @@ export default function App() {
     if (typeof navigator !== 'undefined' && navigator.share) {
       try {
         await navigator.share({
-          title: 'Pet Care Card Sitter Code',
-          text: `Use sitter code ${generatedCode} (or tap ${shareUrl}) to open the Pet Care Card for ${activeSharedPets
+          title: 'Pet Care Card Critter Code',
+          text: `Use Critter Code ${generatedCode} (or tap ${shareUrl}) to open the Pet Care Card for ${activeSharedPets
             .map((p) => p.name || 'my pet')
             .join(', ')}.`,
           url: shareUrl,
@@ -1232,8 +1647,8 @@ export default function App() {
     setIsLoadingSitterCode(true);
     setSitterCodeError('');
     try {
-      const res = await fetch(`/api/cards/${encodeURIComponent(cleanCode)}`);
-      if (!res.ok) {
+      const cleanSnapshot = await loadCritterCodeFromFirestore(cleanCode);
+      if (!cleanSnapshot) {
         if (cachedSitterCard && cachedSitterCard.code === cleanCode) {
           setSharedSnapshot(cachedSitterCard.snapshot);
           navigateToScreen('sitter-view', 1);
@@ -1244,18 +1659,9 @@ export default function App() {
         );
         return;
       }
-      const data = (await res.json()) as {
-        code: string;
-        snapshot: unknown;
-      };
-      const cleanSnapshot = sanitizeSnapshot(data?.snapshot);
-      if (cleanSnapshot) {
-        saveSitterCache(cleanCode, cleanSnapshot);
-        setSharedSnapshot(cleanSnapshot);
-        navigateToScreen('sitter-view', 1);
-      } else {
-        setSitterCodeError('Invalid card data received.');
-      }
+      saveSitterCache(cleanCode, cleanSnapshot);
+      setSharedSnapshot(cleanSnapshot);
+      navigateToScreen('sitter-view', 1);
     } catch {
       if (cachedSitterCard && cachedSitterCard.code === cleanCode) {
         setSharedSnapshot(cachedSitterCard.snapshot);
@@ -1269,101 +1675,47 @@ export default function App() {
   };
 
   const showAddGhostCircle =
-    (isWiggling || circles.length === 0) && circles.length < 5;
+    (isWiggling || circles.length === 0) && circles.length < MAX_PAW_CIRCLES;
   const totalStageItems = circles.length + (showAddGhostCircle ? 1 : 0);
   const pawPositions = useMemo(
-    () => getPawPositions(totalStageItems),
-    [totalStageItems]
+    () => getPawPositions(totalStageItems, isWiggling),
+    [totalStageItems, isWiggling]
   );
 
-  // Determine which circle occupies the large bottom paw pad (most recently viewed or slid into pad)
-  const mainPadCircleId = useMemo(() => {
-    const activeSlot = circles.find((c) => c.id === activeCircleId);
-    if (activeSlot) {
-      return activeSlot.id;
-    }
-    const firstFilled = circles.find((c) => isPetAlreadyAdded(c.pet));
-    if (firstFilled) {
-      return firstFilled.id;
-    }
-    return circles[0]?.id || '';
-  }, [circles, activeCircleId]);
-
+  // Map circles 1-to-1 with paw positions (index 0 = main bottom pad, expanding up to 10)
   const circleLayoutMap = useMemo(() => {
     const map = new Map<string, PawPosition>();
-    let toeSlotIdx = 1;
-    for (const circle of circles) {
-      if (circle.id === mainPadCircleId) {
-        map.set(
-          circle.id,
-          pawPositions[0] || { x: 0, y: 84, isMainPad: true }
-        );
-      } else {
-        map.set(
-          circle.id,
-          pawPositions[toeSlotIdx] || { x: 0, y: 0, isMainPad: false }
-        );
-        toeSlotIdx += 1;
-      }
-    }
+    circles.forEach((circle, idx) => {
+      map.set(
+        circle.id,
+        pawPositions[idx] || { x: 0, y: 0, sizePx: 80, isMainPad: idx === 0 }
+      );
+    });
     return map;
-  }, [circles, mainPadCircleId, pawPositions]);
+  }, [circles, pawPositions]);
 
-  // Universal Bottom Arrow Navigation Bar rendered on EVERY screen
+  circleLayoutMapRef.current = circleLayoutMap;
+
+  // Bottom Back-Only Navigation Bar (never allows skipping forward)
   const renderBottomNavArrows = () => {
+    if (!canGoBack) return null;
     const prevLabel = prevScreenLabel();
-    const nextLabel = nextScreenLabel();
 
     return (
       <div className="no-print pt-3.5 mt-3 border-t border-slate-200/80 flex items-center justify-between gap-2 shrink-0">
-        {canGoBack ? (
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.92 }}
-            whileHover={{ scale: 1.03 }}
-            transition={{ type: 'spring', stiffness: 450, damping: 22 }}
-            onClick={handleGoBack}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-slate-200/80 hover:bg-slate-300/80 text-slate-800 text-xs font-medium transition-colors cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate max-w-[115px]">
-              {prevLabel || 'Back'}
-            </span>
-          </motion.button>
-        ) : (
-          <div />
-        )}
-
-        {canGoForward ? (
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.92 }}
-            whileHover={{ scale: 1.03 }}
-            transition={{ type: 'spring', stiffness: 450, damping: 22 }}
-            onClick={handleGoForward}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-(--cs-accent) hover:bg-(--cs-accent-hover) text-(--cs-on-accent) text-xs font-medium transition-colors cursor-pointer ml-auto"
-          >
-            <span className="truncate max-w-[125px]">
-              {nextLabel || 'Next'}
-            </span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-          </motion.button>
-        ) : (
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.92 }}
-            whileHover={{ scale: 1.03 }}
-            transition={{ type: 'spring', stiffness: 450, damping: 22 }}
-            onClick={() => {
-              setSharedSnapshot(null);
-              navigateToScreen('role-select', -1);
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-(--cs-accent) hover:bg-(--cs-accent-hover) text-(--cs-on-accent) text-xs font-medium transition-colors cursor-pointer ml-auto"
-          >
-            <span>Start screen</span>
-            <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-          </motion.button>
-        )}
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.92 }}
+          whileHover={{ scale: 1.03 }}
+          transition={{ type: 'spring', stiffness: 450, damping: 22 }}
+          onClick={handleGoBack}
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-slate-200/80 hover:bg-slate-300/80 text-slate-800 text-xs font-medium transition-colors cursor-pointer"
+        >
+          <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate max-w-[140px]">
+            {prevLabel || 'Back'}
+          </span>
+        </motion.button>
       </div>
     );
   };
@@ -1371,10 +1723,10 @@ export default function App() {
   return (
     <div
       onKeyDown={handleFieldKeyDown}
-      className="min-h-screen bg-(--cs-app-bg) flex flex-col items-center justify-center px-4 py-6 select-none sm:select-auto"
+      className="min-h-[100dvh] w-full bg-[#f7f8f7] text-slate-900 flex flex-col select-none sm:select-auto pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] pl-[env(safe-area-inset-left,0px)] pr-[env(safe-area-inset-right,0px)]"
     >
       {gmpQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm w-full mb-3 rounded-xl max-w-[380px]">
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm w-full">
           <span>
             Google Maps Platform quota reached. If you are the app owner, visit{' '}
             <a
@@ -1413,50 +1765,54 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Top minimal step indicator & small arrow navigation */}
-      <div className="no-print w-full max-w-[380px] flex items-center justify-between mb-3 px-1 text-(--cs-chrome-muted) text-xs">
-        <div className="flex items-center gap-2">
-          {canGoBack && (
-            <motion.button
-              type="button"
-              whileTap={{ scale: 0.88 }}
-              whileHover={{ scale: 1.06 }}
-              transition={{ type: 'spring', stiffness: 450, damping: 22 }}
-              onClick={handleGoBack}
-              aria-label="Previous screen"
-              className="w-8 h-8 rounded-full bg-neutral-800 hover:bg-neutral-700 text-neutral-200 flex items-center justify-center transition-colors cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </motion.button>
-          )}
-          <span className="font-medium tracking-tight text-neutral-300">
-            {SCREEN_LABELS[currentScreen]}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {canGoForward && (
-            <motion.button
-              type="button"
-              whileTap={{ scale: 0.88 }}
-              whileHover={{ scale: 1.06 }}
-              transition={{ type: 'spring', stiffness: 450, damping: 22 }}
-              onClick={handleGoForward}
-              aria-label="Next screen"
-              className="w-8 h-8 rounded-full bg-(--cs-accent) hover:bg-(--cs-accent-hover) text-(--cs-on-accent) flex items-center justify-center transition-colors cursor-pointer"
-            >
-              <ArrowRight className="w-4 h-4" />
-            </motion.button>
-          )}
-        </div>
-      </div>
-
-      {/* Main single-screen mobile card frame with 1-finger swipe & directional slide transitions */}
+      {/* Full-screen mobile app shell with 1-finger back swipe & directional slide transitions */}
       <div
         onPointerDown={handleContainerPointerDown}
         onPointerUp={handleContainerPointerUp}
-        className="print-container w-full max-w-[380px] min-h-[680px] bg-(--cs-card) rounded-[28px] shadow-2xl overflow-hidden flex flex-col relative text-slate-900 touch-pan-y"
+        className="print-container flex-1 w-full max-w-[480px] mx-auto bg-[#f7f8f7] overflow-x-hidden flex flex-col relative text-slate-900 touch-pan-y"
       >
+        {/* Top-right square dark mode slider toggle (🌕 left, 🌑 right) */}
+        <div className="no-print flex items-center justify-end px-6 pt-3 shrink-0">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={isDarkMode}
+            aria-label="Toggle dark mode"
+            data-no-swipe="true"
+            onClick={() => setIsDarkMode((prev) => !prev)}
+            className={`relative w-[62px] h-[30px] rounded-md border p-0.5 flex items-center justify-between cursor-pointer transition-colors focus:outline-none ${
+              isDarkMode
+                ? 'bg-[#1b2420] border-[#31403a]'
+                : 'bg-slate-200/90 border-slate-300'
+            }`}
+          >
+            <motion.span
+              aria-hidden="true"
+              animate={{ x: isDarkMode ? 30 : 0 }}
+              transition={{ type: 'spring', stiffness: 480, damping: 32 }}
+              className={`absolute top-0.5 left-0.5 w-[26px] h-[24px] rounded-[4px] shadow-xs ${
+                isDarkMode ? 'bg-[#0d5c46]' : 'bg-white'
+              }`}
+            />
+            <span
+              aria-hidden="true"
+              className={`relative z-10 w-[26px] h-full flex items-center justify-center text-[13px] leading-none transition-opacity ${
+                isDarkMode ? 'opacity-45' : 'opacity-100'
+              }`}
+            >
+              🌕
+            </span>
+            <span
+              aria-hidden="true"
+              className={`relative z-10 w-[26px] h-full flex items-center justify-center text-[13px] leading-none transition-opacity ${
+                isDarkMode ? 'opacity-100' : 'opacity-45'
+              }`}
+            >
+              🌑
+            </span>
+          </button>
+        </div>
+
         <AnimatePresence
           mode="popLayout"
           initial={false}
@@ -1470,7 +1826,7 @@ export default function App() {
             animate="center"
             exit="exit"
             transition={pageSpringTransition}
-            className="flex-1 flex flex-col min-h-[680px] w-full"
+            className="flex-1 flex flex-col min-h-0 w-full"
           >
             {/* ============================================================
                 SCREEN 0A: ROLE SELECT (Owner vs. Sitter beginning screen)
@@ -1501,20 +1857,20 @@ export default function App() {
                         setSharedSnapshot(null);
                         navigateToScreen('start', 1);
                       }}
-                      className="w-full p-4 rounded-2xl bg-accent-gradient hover:brightness-95 text-(--cs-on-accent) text-left shadow-md flex items-center gap-3.5 cursor-pointer"
+                      className="w-full p-4 rounded-2xl bg-[#0d5c46] hover:bg-[#0a4836] text-white text-left shadow-md flex items-center gap-3.5 cursor-pointer"
                     >
                       <div className="w-11 h-11 rounded-full bg-white/15 flex items-center justify-center shrink-0">
-                        <User className="w-5 h-5 text-(--cs-on-accent)" />
+                        <User className="w-5 h-5 text-white" />
                       </div>
                       <div className="flex-1">
                         <div className="text-sm font-bold">
                           I&apos;m an Owner
                         </div>
-                        <div className="text-xs text-(--cs-on-accent)/80 mt-0.5">
+                        <div className="text-xs text-white/80 mt-0.5">
                           Create or update your pet&apos;s care card
                         </div>
                       </div>
-                      <ArrowRight className="w-4 h-4 text-(--cs-on-accent)/80 shrink-0" />
+                      <ArrowRight className="w-4 h-4 text-white/80 shrink-0" />
                     </motion.button>
 
                     <motion.button
@@ -1527,20 +1883,20 @@ export default function App() {
                         damping: 22,
                       }}
                       onClick={() => navigateToScreen('sitter-import', 1)}
-                      className="w-full p-4 rounded-2xl bg-accent-gradient hover:brightness-95 text-(--cs-on-accent) text-left shadow-md flex items-center gap-3.5 cursor-pointer"
+                      className="w-full p-4 rounded-2xl bg-white border border-slate-200 hover:border-slate-300 text-slate-900 text-left shadow-xs flex items-center gap-3.5 cursor-pointer"
                     >
-                      <div className="w-11 h-11 rounded-full bg-white/15 flex items-center justify-center shrink-0">
-                        <Users className="w-5 h-5 text-(--cs-on-accent)" />
+                      <div className="w-11 h-11 rounded-full bg-[#0d5c46]/10 flex items-center justify-center shrink-0">
+                        <Users className="w-5 h-5 text-[#0d5c46]" />
                       </div>
                       <div className="flex-1">
-                        <div className="text-sm font-bold">
+                        <div className="text-sm font-bold text-slate-900">
                           I&apos;m a Sitter
                         </div>
-                        <div className="text-xs text-(--cs-on-accent)/80 mt-0.5">
-                          Enter the sitter code sent by the owner
+                        <div className="text-xs text-slate-500 mt-0.5">
+                          Enter the Critter Code sent by the owner
                         </div>
                       </div>
-                      <ArrowRight className="w-4 h-4 text-(--cs-on-accent)/80 shrink-0" />
+                      <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
                     </motion.button>
 
                     {cachedSitterCard && (
@@ -1551,7 +1907,7 @@ export default function App() {
                           setSharedSnapshot(cachedSitterCard.snapshot);
                           navigateToScreen('sitter-view', 1);
                         }}
-                        className="w-full py-2.5 px-3.5 rounded-xl bg-(--cs-accent)/10 hover:bg-(--cs-accent)/15 border border-(--cs-accent)/25 text-(--cs-accent) text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer"
+                        className="w-full py-2.5 px-3.5 rounded-xl bg-[#0d5c46]/10 hover:bg-[#0d5c46]/15 border border-[#0d5c46]/25 text-[#0d5c46] text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer"
                       >
                         <span className="truncate">
                           Resume saved card:{' '}
@@ -1565,19 +1921,17 @@ export default function App() {
                     )}
                   </div>
                 </div>
-
-                {renderBottomNavArrows()}
               </div>
             )}
 
             {/* ============================================================
-                SCREEN 0B: SITTER IMPORT (Enter 6-character Sitter Code)
+                SCREEN 0B: SITTER IMPORT (Enter 6-character Critter Code)
                ============================================================ */}
             {currentScreen === 'sitter-import' && (
               <div className="flex-1 flex flex-col justify-between p-6">
                 <div>
                   <h1 className="text-lg font-bold text-slate-900">
-                    Enter Sitter Code
+                    Enter Critter Code
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Type the 6-character code the owner sent you
@@ -1585,13 +1939,13 @@ export default function App() {
                 </div>
 
                 <div className="flex-1 flex flex-col items-center justify-center space-y-4 py-6">
-                  <div className="w-14 h-14 rounded-full bg-(--cs-accent)/10 flex items-center justify-center text-(--cs-accent)">
+                  <div className="w-14 h-14 rounded-full bg-[#0d5c46]/10 flex items-center justify-center text-[#0d5c46]">
                     <KeyRound className="w-6 h-6" />
                   </div>
 
                   <div className="w-full max-w-[260px] space-y-2">
                     <label className="block text-xs font-semibold text-slate-700 text-center">
-                      Sitter Code
+                      Critter Code
                     </label>
                     <input
                       type="text"
@@ -1603,7 +1957,7 @@ export default function App() {
                         if (sitterCodeError) setSitterCodeError('');
                       }}
                       placeholder="E.G. 7K4M9P"
-                      className="w-full px-4 py-3 text-center text-lg font-mono font-bold tracking-[0.25em] uppercase bg-white border border-slate-200 rounded-2xl shadow-xs focus:outline-none focus:border-(--cs-accent)"
+                      className="w-full px-4 py-3 text-center text-lg font-mono font-bold tracking-[0.25em] uppercase bg-white border border-slate-200 rounded-2xl shadow-xs focus:outline-none focus:border-[#0d5c46]"
                     />
                     {sitterCodeError && (
                       <p className="text-xs text-red-600 text-center font-medium">
@@ -1619,7 +1973,7 @@ export default function App() {
                     transition={{ type: 'spring', stiffness: 420, damping: 22 }}
                     disabled={isLoadingSitterCode}
                     onClick={handleLoadSitterCode}
-                    className="w-full max-w-[260px] py-3 px-4 rounded-2xl bg-accent-gradient hover:brightness-95 disabled:opacity-60 text-(--cs-on-accent) text-xs font-semibold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+                    className="w-full max-w-[260px] py-3 px-4 rounded-2xl bg-[#0d5c46] hover:bg-[#0a4836] disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
                   >
                     <span>
                       {isLoadingSitterCode
@@ -1649,7 +2003,7 @@ export default function App() {
                   <motion.h1
                     layout
                     transition={{ type: 'spring', stiffness: 320, damping: 28 }}
-                    className="text-[22px] font-semibold tracking-tight text-(--cs-ink)"
+                    className="text-[22px] font-semibold tracking-tight text-[#111827]"
                   >
                     Add a pet
                   </motion.h1>
@@ -1657,27 +2011,40 @@ export default function App() {
 
                 <div className="flex-1 flex flex-col items-center justify-center">
                   <div
+                    ref={pawStageRef}
                     data-no-swipe="true"
-                    className="relative w-[336px] h-[380px] flex items-center justify-center touch-none"
+                    onPointerMove={handlePawStagePointerMove}
+                    onPointerUp={handlePawStagePointerUp}
+                    onPointerCancel={handlePawStagePointerCancel}
+                    onLostPointerCapture={handlePawStagePointerCancel}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      if (ignoreNextStageClickRef.current) {
+                        e.stopPropagation();
+                      }
+                    }}
+                    className="paw-stage-touch relative w-[336px] h-[380px] flex items-center justify-center touch-none select-none"
                   >
                     <AnimatePresence initial={false}>
                       {circles.map((circle, idx) => {
                         const pos = circleLayoutMap.get(circle.id) || {
                           x: 0,
                           y: 0,
+                          sizePx: 80,
                           isMainPad: false,
                         };
                         const isMainPad = pos.isMainPad;
-                        const sizePx = isMainPad ? 152 : 80;
+                        const sizePx = pos.sizePx;
                         const halfPx = sizePx / 2;
+                        const isLargeCircle = sizePx >= 120;
+                        const isCompactCircle = sizePx < 72;
                         const slotPet = circle.pet;
                         const hasPhoto = Boolean(slotPet?.photoUrl);
                         const hasName = Boolean(slotPet?.name?.trim());
-                        const isBeingDragged = draggingCircleId === circle.id;
-                        const targetX =
-                          pos.x + (isBeingDragged ? dragOffset.x : 0);
-                        const targetY =
-                          pos.y + (isBeingDragged ? dragOffset.y : 0);
+                        const isBeingDragged =
+                          draggingCircleId === circle.id && dragPos !== null;
+                        const targetX = isBeingDragged ? dragPos.x : pos.x;
+                        const targetY = isBeingDragged ? dragPos.y : pos.y;
 
                         return (
                           <motion.div
@@ -1687,12 +2054,20 @@ export default function App() {
                               opacity: 0,
                               x: pos.x,
                               y: pos.y,
+                              width: sizePx,
+                              height: sizePx,
+                              marginTop: -halfPx,
+                              marginLeft: -halfPx,
                             }}
                             animate={{
                               scale: isBeingDragged ? 1.08 : 1,
                               opacity: 1,
                               x: targetX,
                               y: targetY,
+                              width: sizePx,
+                              height: sizePx,
+                              marginTop: -halfPx,
+                              marginLeft: -halfPx,
                             }}
                             exit={{
                               scale: 0,
@@ -1713,10 +2088,6 @@ export default function App() {
                               position: 'absolute',
                               top: '50%',
                               left: '50%',
-                              width: sizePx,
-                              height: sizePx,
-                              marginTop: -halfPx,
-                              marginLeft: -halfPx,
                               zIndex: isBeingDragged
                                 ? 30
                                 : isMainPad
@@ -1725,7 +2096,7 @@ export default function App() {
                             }}
                           >
                             <div
-                              className={`relative w-full h-full transition-[width,height] duration-200 ${
+                              className={`relative w-full h-full ${
                                 isWiggling && !isBeingDragged
                                   ? 'animate-wiggle'
                                   : ''
@@ -1756,33 +2127,43 @@ export default function App() {
                                 onPointerDown={(e) =>
                                   handleCirclePointerDown(e, circle, pos)
                                 }
-                                onPointerMove={handleCirclePointerMove}
-                                onPointerUp={handleCirclePointerUpOrLeave}
-                                onPointerCancel={handleCirclePointerUpOrLeave}
                                 onContextMenu={(e) => e.preventDefault()}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleCircleClick(circle, idx);
+                                  if (e.detail === 0) {
+                                    handleCircleClick(circle, idx);
+                                  }
                                 }}
                                 aria-label={
                                   hasName
                                     ? `Open ${slotPet?.name}`
                                     : `Add pet in slot ${idx + 1}`
                                 }
-                                className="w-full h-full rounded-full bg-(--cs-accent) border-[4.5px] border-white shadow-[0_8px_22px_rgba(0,0,0,0.18)] flex items-center justify-center overflow-hidden cursor-grab active:cursor-grabbing focus:outline-none touch-none"
+                                className={`w-full h-full rounded-full bg-[#0d5c46] ${
+                                  isCompactCircle
+                                    ? 'border-[3px]'
+                                    : isLargeCircle
+                                    ? 'border-[4.5px]'
+                                    : 'border-[4px]'
+                                } border-white shadow-[0_8px_22px_rgba(0,0,0,0.18)] flex items-center justify-center overflow-hidden cursor-grab active:cursor-grabbing focus:outline-none touch-none`}
                               >
                                 {hasPhoto ? (
                                   <img
                                     src={slotPet!.photoUrl}
                                     alt={slotPet!.name || 'Pet photo'}
+                                    draggable={false}
                                     decoding="async"
                                     referrerPolicy="no-referrer"
-                                    className="w-full h-full object-cover rounded-full pointer-events-none"
+                                    className="w-full h-full object-cover rounded-full pointer-events-none select-none"
                                   />
                                 ) : hasName ? (
                                   <span
-                                    className={`px-2.5 font-semibold text-(--cs-on-accent) text-center leading-tight line-clamp-2 break-words pointer-events-none ${
-                                      isMainPad ? 'text-base' : 'text-xs'
+                                    className={`font-semibold text-white text-center leading-tight line-clamp-2 break-words pointer-events-none ${
+                                      isLargeCircle
+                                        ? 'px-2.5 text-base'
+                                        : isCompactCircle
+                                        ? 'px-1 text-[10px]'
+                                        : 'px-2 text-xs'
                                     }`}
                                   >
                                     {slotPet!.name}
@@ -1790,8 +2171,12 @@ export default function App() {
                                 ) : (
                                   <Plus
                                     className={`${
-                                      isMainPad ? 'w-12 h-12' : 'w-7 h-7'
-                                    } text-(--cs-on-accent) stroke-[2.2] pointer-events-none`}
+                                      isLargeCircle
+                                        ? 'w-12 h-12'
+                                        : isCompactCircle
+                                        ? 'w-5 h-5'
+                                        : 'w-7 h-7'
+                                    } text-white stroke-[2.2] pointer-events-none`}
                                   />
                                 )}
                               </motion.button>
@@ -1816,9 +2201,19 @@ export default function App() {
                                         handleDeleteCircle(e, circle.id)
                                       }
                                       aria-label={`Delete circle ${idx + 1}`}
-                                      className="absolute -top-1 -left-1 w-[28px] h-[28px] rounded-full bg-(--cs-danger) border-[3px] border-white shadow-[0_3px_8px_rgba(0,0,0,0.22)] flex items-center justify-center cursor-pointer z-10 focus:outline-none"
+                                      className={`absolute -top-1 -left-1 rounded-full bg-[#e12d2d] border-white shadow-[0_3px_8px_rgba(0,0,0,0.22)] flex items-center justify-center cursor-pointer z-10 focus:outline-none ${
+                                        isCompactCircle
+                                          ? 'w-[22px] h-[22px] border-2'
+                                          : 'w-[28px] h-[28px] border-[3px]'
+                                      }`}
                                     >
-                                      <span className="w-3 h-[2.5px] bg-white rounded-full block" />
+                                      <span
+                                        className={`${
+                                          isCompactCircle
+                                            ? 'w-2.5 h-[2px]'
+                                            : 'w-3 h-[2.5px]'
+                                        } bg-white rounded-full block`}
+                                      />
                                     </motion.button>
 
                                     {(hasName || hasPhoto) && (
@@ -1845,9 +2240,19 @@ export default function App() {
                                         aria-label={`Add photo for ${
                                           slotPet?.name || `pet ${idx + 1}`
                                         }`}
-                                        className="absolute -top-1 -right-1 w-[28px] h-[28px] rounded-full bg-(--cs-accent) border-[3px] border-white shadow-[0_3px_8px_rgba(0,0,0,0.22)] flex items-center justify-center cursor-pointer z-10 focus:outline-none"
+                                        className={`absolute -top-1 -right-1 rounded-full bg-[#0d5c46] border-white shadow-[0_3px_8px_rgba(0,0,0,0.22)] flex items-center justify-center cursor-pointer z-10 focus:outline-none ${
+                                          isCompactCircle
+                                            ? 'w-[22px] h-[22px] border-2'
+                                            : 'w-[28px] h-[28px] border-[3px]'
+                                        }`}
                                       >
-                                        <Camera className="w-3.5 h-3.5 text-(--cs-on-accent) stroke-[2.2]" />
+                                        <Camera
+                                          className={`${
+                                            isCompactCircle
+                                              ? 'w-3 h-3'
+                                              : 'w-3.5 h-3.5'
+                                          } text-white stroke-[2.2]`}
+                                        />
                                       </motion.button>
                                     )}
                                   </>
@@ -1858,74 +2263,99 @@ export default function App() {
                         );
                       })}
 
-                      {showAddGhostCircle && (
-                        <motion.div
-                          key="ghost-add-circle"
-                          initial={{
-                            scale: 0,
-                            opacity: 0,
-                            x: pawPositions[circles.length]?.x || 0,
-                            y: pawPositions[circles.length]?.y || 0,
-                          }}
-                          animate={{
-                            scale: 1,
-                            opacity: 0.48,
-                            x: pawPositions[circles.length]?.x || 0,
-                            y: pawPositions[circles.length]?.y || 0,
-                          }}
-                          exit={{
-                            scale: 0,
-                            opacity: 0,
-                            transition: {
-                              type: 'spring',
-                              stiffness: 420,
-                              damping: 26,
-                            },
-                          }}
-                          transition={{
-                            type: 'spring',
-                            stiffness: 300,
-                            damping: 24,
-                            mass: 0.85,
-                          }}
-                          style={{
-                            position: 'absolute',
-                            top: '50%',
-                            left: '50%',
-                            width: pawPositions[circles.length]?.isMainPad
-                              ? 152
-                              : 80,
-                            height: pawPositions[circles.length]?.isMainPad
-                              ? 152
-                              : 80,
-                            marginTop: pawPositions[circles.length]?.isMainPad
-                              ? -76
-                              : -40,
-                            marginLeft: pawPositions[circles.length]?.isMainPad
-                              ? -76
-                              : -40,
-                          }}
-                        >
-                          <motion.button
-                            type="button"
-                            whileTap={{ scale: 0.88 }}
-                            whileHover={{ scale: 1.06 }}
+                      {showAddGhostCircle && (() => {
+                        const ghostPos = pawPositions[circles.length] || {
+                          x: 0,
+                          y: 0,
+                          sizePx: 80,
+                          isMainPad: false,
+                        };
+                        const ghostSize = ghostPos.sizePx;
+                        const ghostHalf = ghostSize / 2;
+                        const ghostCompact = ghostSize < 72;
+                        return (
+                          <motion.div
+                            key="ghost-add-circle"
+                            initial={{
+                              scale: 0,
+                              opacity: 0,
+                              x: ghostPos.x,
+                              y: ghostPos.y,
+                              width: ghostSize,
+                              height: ghostSize,
+                              marginTop: -ghostHalf,
+                              marginLeft: -ghostHalf,
+                            }}
+                            animate={{
+                              scale: 1,
+                              opacity: 0.48,
+                              x: ghostPos.x,
+                              y: ghostPos.y,
+                              width: ghostSize,
+                              height: ghostSize,
+                              marginTop: -ghostHalf,
+                              marginLeft: -ghostHalf,
+                            }}
+                            exit={{
+                              scale: 0,
+                              opacity: 0,
+                              transition: {
+                                type: 'spring',
+                                stiffness: 420,
+                                damping: 26,
+                              },
+                            }}
                             transition={{
                               type: 'spring',
-                              stiffness: 420,
-                              damping: 20,
+                              stiffness: 300,
+                              damping: 24,
+                              mass: 0.85,
                             }}
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={handleAddCircleBack}
-                            aria-label="Add circle slot"
-                            className="w-full h-full rounded-full bg-(--cs-accent) border-[4.5px] border-white shadow-[0_8px_22px_rgba(0,0,0,0.16)] flex items-center justify-center cursor-pointer focus:outline-none"
+                            style={{
+                              position: 'absolute',
+                              top: '50%',
+                              left: '50%',
+                            }}
                           >
-                            <Plus className="w-7 h-7 text-(--cs-on-accent) stroke-[2.2] pointer-events-none" />
-                          </motion.button>
-                        </motion.div>
-                      )}
+                            <motion.button
+                              type="button"
+                              whileTap={{ scale: 0.88 }}
+                              whileHover={{ scale: 1.06 }}
+                              transition={{
+                                type: 'spring',
+                                stiffness: 420,
+                                damping: 20,
+                              }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={handleAddCircleBack}
+                              aria-label="Add circle slot"
+                              className={`w-full h-full rounded-full bg-[#0d5c46] ${
+                                ghostCompact ? 'border-[3px]' : 'border-[4.5px]'
+                              } border-white shadow-[0_8px_22px_rgba(0,0,0,0.16)] flex items-center justify-center cursor-pointer focus:outline-none`}
+                            >
+                              <Plus
+                                className={`${
+                                  ghostCompact ? 'w-5 h-5' : 'w-7 h-7'
+                                } text-white stroke-[2.2] pointer-events-none`}
+                              />
+                            </motion.button>
+                          </motion.div>
+                        );
+                      })()}
                     </AnimatePresence>
                   </div>
+
+                  {isWiggling && circles.length < MAX_PAW_CIRCLES && (
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.94 }}
+                      onClick={handleAddCircleBack}
+                      className="mt-2 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#0d5c46]/10 hover:bg-[#0d5c46]/15 border border-[#0d5c46]/25 text-[#0d5c46] text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5 stroke-[2.4]" />
+                      <span>Add circle</span>
+                    </motion.button>
+                  )}
                 </div>
 
                 {renderBottomNavArrows()}
@@ -1958,7 +2388,7 @@ export default function App() {
                         damping: 22,
                       }}
                       onClick={openPhotoSourceMenu}
-                      className="w-28 h-28 rounded-full bg-(--cs-accent) border-[4px] border-white shadow-[0_8px_22px_rgba(0,0,0,0.16)] flex flex-col items-center justify-center text-(--cs-on-accent) overflow-hidden cursor-pointer focus:outline-none"
+                      className="w-28 h-28 rounded-full bg-[#0d5c46] border-[4px] border-white shadow-[0_8px_22px_rgba(0,0,0,0.16)] flex flex-col items-center justify-center text-white overflow-hidden cursor-pointer focus:outline-none"
                     >
                       {currentPet.photoUrl ? (
                         <img
@@ -1982,7 +2412,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={openPhotoSourceMenu}
-                          className="text-xs font-medium text-(--cs-accent) hover:underline cursor-pointer"
+                          className="text-xs font-medium text-[#0d5c46] hover:underline cursor-pointer"
                         >
                           Change photo
                         </button>
@@ -2014,9 +2444,22 @@ export default function App() {
                         }))
                       }
                       placeholder="Enter pet name"
-                      className="w-full px-4 py-2.5 text-center text-base font-semibold bg-white border border-slate-200 rounded-2xl shadow-xs focus:outline-none focus:border-(--cs-accent)"
+                      className="w-full px-4 py-2.5 text-center text-base font-semibold bg-white border border-slate-200 rounded-2xl shadow-xs focus:outline-none focus:border-[#0d5c46]"
                     />
                   </div>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.96 }}
+                    whileHover={{ scale: 1.02 }}
+                    transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+                    disabled={!currentPet.name.trim()}
+                    onClick={() => navigateToScreen('pet-cards', 1)}
+                    className="w-full max-w-[260px] py-3 px-4 rounded-2xl bg-[#0d5c46] hover:bg-[#0a4836] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+                  >
+                    <span>Continue</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </motion.button>
                 </div>
 
                 {renderBottomNavArrows()}
@@ -2027,7 +2470,12 @@ export default function App() {
                 SCREEN 3: PET CARDS (Unified Pet Card + Edit Card in one screen)
                ============================================================ */}
             {currentScreen === 'pet-cards' && (
-              <div className="flex-1 flex flex-col justify-between p-6">
+              <div
+                onClick={() => {
+                  if (isWiggling) setIsWiggling(false);
+                }}
+                className="flex-1 flex flex-col justify-between p-6"
+              >
                 <div className="space-y-3 overflow-y-auto pr-0.5">
                   <div>
                     <h1 className="text-lg font-bold text-slate-900">
@@ -2046,7 +2494,7 @@ export default function App() {
                         whileTap={{ scale: 0.92 }}
                         onClick={openPhotoSourceMenu}
                         title="Change pet photo"
-                        className="w-16 h-16 rounded-full bg-(--cs-accent) border-2 border-white shadow-sm flex flex-col items-center justify-center text-(--cs-on-accent) overflow-hidden shrink-0 cursor-pointer"
+                        className="w-16 h-16 rounded-full bg-[#0d5c46] border-2 border-white shadow-sm flex flex-col items-center justify-center text-white overflow-hidden shrink-0 cursor-pointer"
                       >
                         {currentPet.photoUrl ? (
                           <img
@@ -2057,7 +2505,7 @@ export default function App() {
                           />
                         ) : (
                           <>
-                            <Camera className="w-5 h-5 text-(--cs-on-accent)" />
+                            <Camera className="w-5 h-5 text-white" />
                             <span className="text-[10px] mt-0.5">Photo</span>
                           </>
                         )}
@@ -2075,7 +2523,7 @@ export default function App() {
                             }))
                           }
                           placeholder="Pet name"
-                          className="w-full px-2.5 py-1 text-sm font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                          className="w-full px-2.5 py-1 text-sm font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                         />
                         <div className="grid grid-cols-3 gap-1">
                           <input
@@ -2089,7 +2537,7 @@ export default function App() {
                               }))
                             }
                             placeholder="Age"
-                            className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-(--cs-accent)"
+                            className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
                           />
                           <input
                             type="text"
@@ -2102,9 +2550,9 @@ export default function App() {
                               }))
                             }
                             placeholder="Breed"
-                            className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-(--cs-accent)"
+                            className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
                           />
-                          <div className="flex items-center bg-slate-50 border border-slate-200 rounded-md overflow-hidden focus-within:border-(--cs-accent)">
+                          <div className="flex items-center bg-slate-50 border border-slate-200 rounded-md overflow-hidden focus-within:border-[#0d5c46]">
                             <input
                               type="text"
                               inputMode="decimal"
@@ -2119,20 +2567,9 @@ export default function App() {
                               placeholder="Wt"
                               className="w-full min-w-0 px-1.5 py-1 text-[11px] font-mono bg-transparent focus:outline-none"
                             />
-                            <select
-                              value={currentPet.weightUnit || 'lbs'}
-                              onChange={(e) =>
-                                updateCurrentPet((p) => ({
-                                  ...p,
-                                  weightUnit: e.target.value as WeightUnit,
-                                }))
-                              }
-                              aria-label="Weight unit"
-                              className="pr-1 py-1 text-[10px] font-semibold text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-                            >
-                              <option value="lbs">lbs</option>
-                              <option value="oz">oz</option>
-                            </select>
+                            <span className="pr-1.5 py-1 text-[10px] font-semibold text-slate-600 shrink-0">
+                              kg
+                            </span>
                           </div>
                         </div>
 
@@ -2146,9 +2583,9 @@ export default function App() {
                               }))
                             }
                             aria-label="Sex and spay/neuter status"
-                            className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus:outline-none focus:border-(--cs-accent) ${
+                            className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus:outline-none focus:border-[#0d5c46] ${
                               currentPet.sexStatus
-                                ? 'bg-(--cs-accent)/10 text-(--cs-accent) border-(--cs-accent)/30'
+                                ? 'bg-[#0d5c46]/10 text-[#0d5c46] border-[#0d5c46]/30'
                                 : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'
                             }`}
                           >
@@ -2163,48 +2600,238 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Household slot switcher */}
-                  {filledPets.length > 1 && (
+                  {/* Household slot switcher (synchronized 1-to-1 with The Paw) */}
+                  {filledCircleSlots.length > 1 && (
                     <div className="space-y-1.5">
                       <div className="text-xs font-semibold text-slate-600">
                         Household pets
                       </div>
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        {filledPets.map((pet) => {
-                          const cId = circles[pet.slotIndex]?.id;
-                          const isSelected = pet.slotIndex === activeIndex;
-                          const label = pet.name.trim() || `Pet ${pet.slotIndex + 1}`;
-                          return (
-                            <motion.button
-                              key={pet.slotIndex}
-                              type="button"
-                              whileTap={{ scale: 0.92 }}
-                              onClick={() => {
-                                if (cId) setActiveCircleId(cId);
-                              }}
-                              aria-label={`Select ${label}`}
-                              title={label}
-                              className={`w-12 h-12 rounded-full bg-(--cs-accent) border-2 border-white shadow-sm flex items-center justify-center overflow-hidden shrink-0 transition-all cursor-pointer focus:outline-none ${
-                                isSelected
-                                  ? 'ring-2 ring-(--cs-accent) ring-offset-2 scale-105'
-                                  : 'opacity-75 hover:opacity-100'
-                              }`}
-                            >
-                              {pet.photoUrl ? (
-                                <img
-                                  src={pet.photoUrl}
-                                  alt={label}
-                                  referrerPolicy="no-referrer"
-                                  className="w-full h-full object-cover rounded-full"
-                                />
-                              ) : (
-                                <span className="px-1 text-[10px] font-semibold text-(--cs-on-accent) text-center leading-tight line-clamp-2 break-words">
-                                  {label}
-                                </span>
-                              )}
-                            </motion.button>
-                          );
-                        })}
+                      <div
+                        ref={householdRowRef}
+                        data-no-swipe="true"
+                        onPointerMove={handleHouseholdRowPointerMove}
+                        onPointerUp={handleHouseholdRowPointerUp}
+                        onPointerCancel={handleHouseholdRowPointerCancel}
+                        onLostPointerCapture={handleHouseholdRowPointerCancel}
+                        onContextMenu={(e) => e.preventDefault()}
+                        onClick={(e) => {
+                          if (ignoreNextHouseholdClickRef.current) {
+                            e.stopPropagation();
+                          }
+                        }}
+                        className="paw-stage-touch relative touch-none select-none overflow-visible"
+                        style={{
+                          width:
+                            (Math.min(
+                              HOUSEHOLD_COLS,
+                              Math.max(1, filledCircleSlots.length)
+                            ) -
+                              1) *
+                              householdStepX +
+                            60,
+                          height:
+                            (Math.max(
+                              1,
+                              Math.ceil(
+                                filledCircleSlots.length / HOUSEHOLD_COLS
+                              )
+                            ) -
+                              1) *
+                              householdStepY +
+                            60,
+                        }}
+                      >
+                        <AnimatePresence initial={false}>
+                          {filledCircleSlots.map(({ circle, slotIndex }, rowIdx) => {
+                            const pet = circle.pet!;
+                            const isSelected = circle.id === activeCircleId;
+                            const label =
+                              pet.name.trim() || `Pet ${slotIndex + 1}`;
+                            const slotX =
+                              (rowIdx % HOUSEHOLD_COLS) * householdStepX;
+                            const slotY =
+                              Math.floor(rowIdx / HOUSEHOLD_COLS) *
+                              householdStepY;
+                            const isBeingDragged =
+                              draggingHouseholdId === circle.id &&
+                              householdDragPos !== null;
+                            const targetX = isBeingDragged
+                              ? householdDragPos.x
+                              : slotX;
+                            const targetY = isBeingDragged
+                              ? householdDragPos.y
+                              : slotY;
+
+                            return (
+                              <motion.div
+                                key={circle.id}
+                                initial={{
+                                  scale: 0,
+                                  opacity: 0,
+                                  x: slotX,
+                                  y: slotY,
+                                }}
+                                animate={{
+                                  scale: isBeingDragged ? 1.08 : 1,
+                                  opacity: 1,
+                                  x: targetX,
+                                  y: targetY,
+                                }}
+                                exit={{
+                                  scale: 0,
+                                  opacity: 0,
+                                  transition: {
+                                    type: 'spring',
+                                    stiffness: 420,
+                                    damping: 26,
+                                  },
+                                }}
+                                transition={{
+                                  type: 'spring',
+                                  stiffness: isBeingDragged ? 520 : 320,
+                                  damping: isBeingDragged ? 32 : 24,
+                                  mass: isBeingDragged ? 0.6 : 0.85,
+                                }}
+                                style={{
+                                  position: 'absolute',
+                                  top: 6,
+                                  left: 6,
+                                  width: 48,
+                                  height: 48,
+                                  zIndex: isBeingDragged
+                                    ? 30
+                                    : isSelected
+                                    ? 10
+                                    : 5,
+                                }}
+                              >
+                                <div
+                                  className={`relative w-full h-full ${
+                                    isWiggling && !isBeingDragged
+                                      ? 'animate-wiggle'
+                                      : ''
+                                  }`}
+                                  style={
+                                    isWiggling && !isBeingDragged
+                                      ? {
+                                          animationDelay: `${
+                                            (rowIdx % 3) * -0.07
+                                          }s`,
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  <motion.button
+                                    type="button"
+                                    whileTap={
+                                      isWiggling || isBeingDragged
+                                        ? undefined
+                                        : { scale: 0.92 }
+                                    }
+                                    onPointerDown={(e) =>
+                                      handleHouseholdCirclePointerDown(
+                                        e,
+                                        circle.id,
+                                        slotX,
+                                        slotY
+                                      )
+                                    }
+                                    onContextMenu={(e) => e.preventDefault()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (e.detail === 0) {
+                                        if (isWiggling) {
+                                          setIsWiggling(false);
+                                        } else {
+                                          setActiveCircleId(circle.id);
+                                        }
+                                      }
+                                    }}
+                                    aria-label={`Select ${label}`}
+                                    title={label}
+                                    className={`w-12 h-12 rounded-full bg-[#0d5c46] border-2 border-white shadow-sm flex items-center justify-center overflow-hidden shrink-0 transition-opacity cursor-grab active:cursor-grabbing focus:outline-none touch-none ${
+                                      isSelected
+                                        ? 'ring-2 ring-[#0d5c46] ring-offset-2'
+                                        : 'opacity-80 hover:opacity-100'
+                                    }`}
+                                  >
+                                    {pet.photoUrl ? (
+                                      <img
+                                        src={pet.photoUrl}
+                                        alt={label}
+                                        draggable={false}
+                                        decoding="async"
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-cover rounded-full pointer-events-none select-none"
+                                      />
+                                    ) : (
+                                      <span className="px-1 text-[10px] font-semibold text-white text-center leading-tight line-clamp-2 break-words pointer-events-none">
+                                        {label}
+                                      </span>
+                                    )}
+                                  </motion.button>
+
+                                  <AnimatePresence>
+                                    {isWiggling && (
+                                      <>
+                                        <motion.button
+                                          key={`hh-delete-${circle.id}`}
+                                          type="button"
+                                          initial={{ scale: 0, opacity: 0 }}
+                                          animate={{ scale: 1, opacity: 1 }}
+                                          exit={{ scale: 0, opacity: 0 }}
+                                          whileTap={{ scale: 0.85 }}
+                                          transition={{
+                                            type: 'spring',
+                                            stiffness: 480,
+                                            damping: 22,
+                                          }}
+                                          onPointerDown={(e) =>
+                                            e.stopPropagation()
+                                          }
+                                          onClick={(e) =>
+                                            handleDeleteCircle(e, circle.id)
+                                          }
+                                          aria-label={`Delete ${label}`}
+                                          className="absolute -top-1.5 -left-1.5 w-[22px] h-[22px] rounded-full bg-[#e12d2d] border-2 border-white shadow-[0_2px_6px_rgba(0,0,0,0.22)] flex items-center justify-center cursor-pointer z-10 focus:outline-none"
+                                        >
+                                          <span className="w-2.5 h-[2px] bg-white rounded-full block" />
+                                        </motion.button>
+
+                                        <motion.button
+                                          key={`hh-camera-${circle.id}`}
+                                          type="button"
+                                          initial={{ scale: 0, opacity: 0 }}
+                                          animate={{ scale: 1, opacity: 1 }}
+                                          exit={{ scale: 0, opacity: 0 }}
+                                          whileTap={{ scale: 0.85 }}
+                                          transition={{
+                                            type: 'spring',
+                                            stiffness: 480,
+                                            damping: 22,
+                                          }}
+                                          onPointerDown={(e) =>
+                                            e.stopPropagation()
+                                          }
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setActiveCircleId(circle.id);
+                                            setIsWiggling(false);
+                                            openPhotoSourceMenu();
+                                          }}
+                                          aria-label={`Add photo for ${label}`}
+                                          className="absolute -top-1.5 -right-1.5 w-[22px] h-[22px] rounded-full bg-[#0d5c46] border-2 border-white shadow-[0_2px_6px_rgba(0,0,0,0.22)] flex items-center justify-center cursor-pointer z-10 focus:outline-none"
+                                        >
+                                          <Camera className="w-3 h-3 text-white stroke-[2.2]" />
+                                        </motion.button>
+                                      </>
+                                    )}
+                                  </AnimatePresence>
+                                </div>
+                              </motion.div>
+                            );
+                          })}
+                        </AnimatePresence>
                       </div>
                     </div>
                   )}
@@ -2254,7 +2881,7 @@ export default function App() {
                                 }))
                               }
                               placeholder="Enter feeding schedule, portion sizes, and allergies"
-                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-(--cs-accent)"
+                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#0d5c46]"
                             />
                           </div>
                         </motion.div>
@@ -2303,7 +2930,7 @@ export default function App() {
                                 }))
                               }
                               placeholder="Enter medications, dosage, and how to give them"
-                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-(--cs-accent)"
+                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#0d5c46]"
                             />
                           </div>
                         </motion.div>
@@ -2352,7 +2979,7 @@ export default function App() {
                                 }))
                               }
                               placeholder="Enter walk schedule, harness/leash notes, and triggers"
-                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-(--cs-accent)"
+                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#0d5c46]"
                             />
                           </div>
                         </motion.div>
@@ -2405,7 +3032,7 @@ export default function App() {
                                 }))
                               }
                               placeholder="Enter habits, fears, and what calms your pet down"
-                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-(--cs-accent)"
+                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#0d5c46]"
                             />
                           </div>
                         </motion.div>
@@ -2478,7 +3105,7 @@ export default function App() {
                                         p.emergencyAuth,
                                     }))
                                   }
-                                  className="w-full py-1.5 px-2.5 rounded-lg bg-(--cs-accent)/10 hover:bg-(--cs-accent)/15 border border-(--cs-accent)/25 text-(--cs-accent) text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                                  className="w-full py-1.5 px-2.5 rounded-lg bg-[#0d5c46]/10 hover:bg-[#0d5c46]/15 border border-[#0d5c46]/25 text-[#0d5c46] text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
                                 >
                                   <Copy className="w-3 h-3" />
                                   <span>
@@ -2501,7 +3128,7 @@ export default function App() {
                                   }))
                                 }
                                 placeholder="Vet name"
-                                className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                               />
                               <input
                                 type="tel"
@@ -2516,7 +3143,7 @@ export default function App() {
                                   }))
                                 }
                                 placeholder="(555) 123-4567"
-                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                               />
                             </div>
                             <input
@@ -2530,7 +3157,7 @@ export default function App() {
                                 }))
                               }
                               placeholder="After-hours ER clinic"
-                              className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                              className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                             />
                             <div className="grid grid-cols-2 gap-2">
                               <input
@@ -2546,7 +3173,7 @@ export default function App() {
                                   }))
                                 }
                                 placeholder="(555) 123-4567"
-                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                               />
                               <input
                                 type="text"
@@ -2560,7 +3187,7 @@ export default function App() {
                                   }))
                                 }
                                 placeholder="Chip number"
-                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                               />
                             </div>
                             <div className="grid grid-cols-2 gap-2">
@@ -2577,7 +3204,7 @@ export default function App() {
                                   }))
                                 }
                                 placeholder="Backup contact name"
-                                className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                               />
                               <input
                                 type="tel"
@@ -2594,7 +3221,7 @@ export default function App() {
                                   }))
                                 }
                                 placeholder="(555) 123-4567"
-                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                               />
                             </div>
                             <textarea
@@ -2608,7 +3235,7 @@ export default function App() {
                                 }))
                               }
                               placeholder="If something's wrong (emergency authorization instructions)"
-                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-(--cs-accent)"
+                              className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#0d5c46]"
                             />
                           </div>
                         </motion.div>
@@ -2680,7 +3307,7 @@ export default function App() {
                                           });
                                         }}
                                         placeholder="Vaccine name"
-                                        className="flex-1 px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                        className="flex-1 px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                       />
                                       <input
                                         type="date"
@@ -2696,7 +3323,7 @@ export default function App() {
                                             return { ...p, vaccines: next };
                                           });
                                         }}
-                                        className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                        className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                       />
                                       <button
                                         type="button"
@@ -2747,7 +3374,7 @@ export default function App() {
                                   ],
                                 }))
                               }
-                              className="text-xs font-semibold text-(--cs-accent) hover:underline cursor-pointer"
+                              className="text-xs font-semibold text-[#0d5c46] hover:underline cursor-pointer"
                             >
                               + Add vaccine
                             </button>
@@ -2786,6 +3413,17 @@ export default function App() {
                       </div>
                     </motion.button>
                   </div>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.97 }}
+                    disabled={!currentPet.name.trim()}
+                    onClick={() => navigateToScreen('share', 1)}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#0d5c46] hover:bg-[#0a4836] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <span>Share Pet Card</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </motion.button>
                 </div>
 
                 {renderBottomNavArrows()}
@@ -2826,26 +3464,14 @@ export default function App() {
                           }))
                         }
                         placeholder="Pet name"
-                        className="w-full px-2.5 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                        className="w-full px-2.5 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                       />
                     </div>
                     <div>
                       <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                        Current weight{' '}
-                        {currentPet.weightLbs.trim() && (
-                          <span className="font-mono text-slate-400">
-                            (
-                            {formatWeightWithKg(
-                              currentPet.weightLbs,
-                              currentPet.weightUnit || 'lbs'
-                            )
-                              .split('(')[1]
-                              ?.replace(')', '') || ''}
-                            )
-                          </span>
-                        )}
+                        Current weight
                       </label>
-                      <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-(--cs-accent)">
+                      <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-[#0d5c46]">
                         <input
                           type="text"
                           inputMode="decimal"
@@ -2860,20 +3486,9 @@ export default function App() {
                           placeholder="Weight"
                           className="w-full min-w-0 px-2.5 py-1.5 text-xs font-mono bg-transparent focus:outline-none"
                         />
-                        <select
-                          value={currentPet.weightUnit || 'lbs'}
-                          onChange={(e) =>
-                            updateCurrentPet((p) => ({
-                              ...p,
-                              weightUnit: e.target.value as WeightUnit,
-                            }))
-                          }
-                          aria-label="Current weight unit"
-                          className="pr-2 py-1.5 text-xs font-semibold text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-                        >
-                          <option value="lbs">lbs</option>
-                          <option value="oz">oz</option>
-                        </select>
+                        <span className="pr-2.5 py-1.5 text-xs font-semibold text-slate-600 shrink-0">
+                          kg
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -2900,7 +3515,7 @@ export default function App() {
                             ],
                           }))
                         }
-                        className="text-xs font-semibold text-(--cs-accent) hover:underline cursor-pointer"
+                        className="text-xs font-semibold text-[#0d5c46] hover:underline cursor-pointer"
                       >
                         + Add vaccine
                       </button>
@@ -2931,7 +3546,7 @@ export default function App() {
                                   });
                                 }}
                                 placeholder="Vaccine name"
-                                className="flex-1 px-2 py-1 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                className="flex-1 px-2 py-1 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                               />
                               <button
                                 type="button"
@@ -2999,7 +3614,7 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Weight History — editable in-place with lbs/oz dropdown + auto kg conversion */}
+                  {/* Weight History — editable in-place in kg */}
                   <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <h2 className="text-xs font-semibold text-slate-900">
@@ -3016,12 +3631,12 @@ export default function App() {
                                 id: `w-${Date.now()}`,
                                 date: new Date().toISOString().slice(0, 10),
                                 weightLbs: p.weightLbs || '',
-                                weightUnit: p.weightUnit || 'lbs',
+                                weightUnit: 'kg',
                               },
                             ],
                           }))
                         }
-                        className="text-xs font-semibold text-(--cs-accent) hover:underline cursor-pointer"
+                        className="text-xs font-semibold text-[#0d5c46] hover:underline cursor-pointer"
                       >
                         + Add weight entry
                       </button>
@@ -3033,13 +3648,7 @@ export default function App() {
                       </p>
                     ) : (
                       <div className="space-y-1.5">
-                        {currentPet.weightHistory.map((w, idx) => {
-                          const unit =
-                            w.weightUnit || currentPet.weightUnit || 'lbs';
-                          const kgPart = formatWeightWithKg(w.weightLbs, unit)
-                            .split('(')[1]
-                            ?.replace(')', '');
-                          return (
+                        {currentPet.weightHistory.map((w, idx) => (
                             <div
                               key={w.id}
                               className="flex items-center gap-1.5"
@@ -3057,7 +3666,7 @@ export default function App() {
                                 }}
                                 className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg"
                               />
-                              <div className="flex-1 flex items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-(--cs-accent)">
+                              <div className="flex-1 flex items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-[#0d5c46]">
                                 <input
                                   type="text"
                                   inputMode="decimal"
@@ -3077,31 +3686,9 @@ export default function App() {
                                   placeholder="Weight"
                                   className="w-full min-w-0 px-2 py-1 text-xs font-mono bg-transparent focus:outline-none"
                                 />
-                                {kgPart && (
-                                  <span className="text-[10px] font-mono text-slate-400 pr-1 shrink-0">
-                                    ({kgPart})
-                                  </span>
-                                )}
-                                <select
-                                  value={unit}
-                                  onChange={(e) => {
-                                    const nextUnit = e.target
-                                      .value as WeightUnit;
-                                    updateCurrentPet((p) => {
-                                      const next = [...p.weightHistory];
-                                      next[idx] = {
-                                        ...next[idx],
-                                        weightUnit: nextUnit,
-                                      };
-                                      return { ...p, weightHistory: next };
-                                    });
-                                  }}
-                                  aria-label="Weight entry unit"
-                                  className="pr-1.5 py-1 text-xs font-semibold text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-                                >
-                                  <option value="lbs">lbs</option>
-                                  <option value="oz">oz</option>
-                                </select>
+                                <span className="pr-2 py-1 text-xs font-semibold text-slate-600 shrink-0">
+                                  kg
+                                </span>
                               </div>
                               <button
                                 type="button"
@@ -3119,8 +3706,7 @@ export default function App() {
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
-                          );
-                        })}
+                        ))}
                       </div>
                     )}
                   </div>
@@ -3149,7 +3735,7 @@ export default function App() {
                       type="button"
                       whileTap={{ scale: 0.94 }}
                       onClick={() => window.print()}
-                      className="px-3 py-1.5 rounded-xl bg-accent-gradient text-(--cs-on-accent) text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                      className="px-3 py-1.5 rounded-xl bg-[#0d5c46] text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer"
                     >
                       <Printer className="w-3.5 h-3.5" />
                       Print
@@ -3180,7 +3766,7 @@ export default function App() {
                       whileTap={{ scale: 0.94 }}
                       onClick={openPhotoSourceMenu}
                       title="Click to upload or change photo"
-                      className="w-28 h-28 rounded-full bg-(--cs-accent) text-(--cs-on-accent) flex flex-col items-center justify-center mx-auto overflow-hidden border-2 border-slate-200 cursor-pointer"
+                      className="w-28 h-28 rounded-full bg-[#0d5c46] text-white flex flex-col items-center justify-center mx-auto overflow-hidden border-2 border-slate-200 cursor-pointer"
                     >
                       {currentPet.photoUrl ? (
                         <img
@@ -3211,7 +3797,7 @@ export default function App() {
                           }))
                         }
                         placeholder="Pet name"
-                        className="w-full px-2.5 py-1 text-center text-base font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                        className="w-full px-2.5 py-1 text-center text-base font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                       />
                       <div className="grid grid-cols-3 gap-1.5">
                         <input
@@ -3225,7 +3811,7 @@ export default function App() {
                             }))
                           }
                           placeholder="Age"
-                          className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                          className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                         />
                         <input
                           type="text"
@@ -3238,9 +3824,9 @@ export default function App() {
                             }))
                           }
                           placeholder="Breed"
-                          className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                          className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                         />
-                        <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-(--cs-accent)">
+                        <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-[#0d5c46]">
                           <input
                             type="text"
                             inputMode="decimal"
@@ -3255,20 +3841,9 @@ export default function App() {
                             placeholder="Wt"
                             className="w-full min-w-0 px-1.5 py-1 text-center text-xs font-mono bg-transparent focus:outline-none"
                           />
-                          <select
-                            value={currentPet.weightUnit || 'lbs'}
-                            onChange={(e) =>
-                              updateCurrentPet((p) => ({
-                                ...p,
-                                weightUnit: e.target.value as WeightUnit,
-                              }))
-                            }
-                            aria-label="Weight unit"
-                            className="pr-1 py-1 text-[10px] font-semibold text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-                          >
-                            <option value="lbs">lbs</option>
-                            <option value="oz">oz</option>
-                          </select>
+                          <span className="pr-1.5 py-1 text-[10px] font-semibold text-slate-600 shrink-0">
+                            kg
+                          </span>
                         </div>
                       </div>
 
@@ -3282,9 +3857,9 @@ export default function App() {
                             }))
                           }
                           aria-label="Sex and spay/neuter status"
-                          className={`px-3 py-0.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus:outline-none focus:border-(--cs-accent) ${
+                          className={`px-3 py-0.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus:outline-none focus:border-[#0d5c46] ${
                             currentPet.sexStatus
-                              ? 'bg-(--cs-accent)/10 text-(--cs-accent) border-(--cs-accent)/30'
+                              ? 'bg-[#0d5c46]/10 text-[#0d5c46] border-[#0d5c46]/30'
                               : 'bg-slate-50 text-slate-500 border-slate-200'
                           }`}
                         >
@@ -3308,7 +3883,7 @@ export default function App() {
                         }))
                       }
                       placeholder="Identifying details, collar, or temperament notes"
-                      className="w-full p-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                      className="w-full p-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                     />
 
                     <div className="pt-2 border-t border-slate-200 text-xs space-y-2 font-mono text-left">
@@ -3328,7 +3903,7 @@ export default function App() {
                             }))
                           }
                           placeholder="Enter chip number"
-                          className="flex-1 px-2 py-1 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                          className="flex-1 px-2 py-1 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                         />
                       </div>
                       <div className="flex items-center gap-2">
@@ -3348,7 +3923,7 @@ export default function App() {
                             }))
                           }
                           placeholder="(555) 123-4567"
-                          className="flex-1 px-2 py-1 text-xs font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                          className="flex-1 px-2 py-1 text-xs font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                         />
                       </div>
                     </div>
@@ -3364,7 +3939,7 @@ export default function App() {
                       }
                       className={`w-full py-2 px-3 rounded-xl text-xs font-bold tracking-wide uppercase transition-colors cursor-pointer ${
                         currentPet.doNotChase
-                          ? 'bg-red-600 text-(--cs-on-accent) shadow-xs'
+                          ? 'bg-red-600 text-white shadow-xs'
                           : 'bg-slate-100 text-slate-500 border border-dashed border-slate-300'
                       }`}
                     >
@@ -3412,7 +3987,7 @@ export default function App() {
                               }
                               className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
                                 selected
-                                  ? 'bg-(--cs-accent) text-(--cs-on-accent) border-(--cs-accent)'
+                                  ? 'bg-[#0d5c46] text-white border-[#0d5c46]'
                                   : 'bg-white text-slate-700 border-slate-200'
                               }`}
                             >
@@ -3455,7 +4030,7 @@ export default function App() {
                             type="checkbox"
                             checked={shareConfig.included[row.key]}
                             onChange={() => toggleIncludedSection(row.key)}
-                            className="w-4 h-4 accent-(--cs-accent) rounded cursor-pointer"
+                            className="w-4 h-4 accent-[#0d5c46] rounded cursor-pointer"
                           />
                         </label>
                       ))}
@@ -3472,12 +4047,12 @@ export default function App() {
                           stiffness: 380,
                           damping: 26,
                         }}
-                        className="p-3.5 rounded-2xl bg-white border-2 border-(--cs-accent) space-y-3"
+                        className="p-3.5 rounded-2xl bg-white border-2 border-[#0d5c46] space-y-3"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div>
                             <div className="text-[11px] font-medium text-slate-500">
-                              Sitter Code (no login needed)
+                              Critter Code (no login needed)
                             </div>
                             <div className="text-lg font-mono font-bold tracking-[0.22em] text-slate-900">
                               {generatedCode}
@@ -3488,7 +4063,7 @@ export default function App() {
                               type="button"
                               whileTap={{ scale: 0.94 }}
                               onClick={handleCopyExistingCode}
-                              className="px-3 py-2 rounded-xl bg-(--cs-accent)/10 hover:bg-(--cs-accent)/20 text-(--cs-accent) text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                              className="px-3 py-2 rounded-xl bg-[#0d5c46]/10 hover:bg-[#0d5c46]/20 text-[#0d5c46] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                             >
                               {copiedCode ? (
                                 <>
@@ -3516,7 +4091,7 @@ export default function App() {
                         </div>
 
                         <div className="flex items-center gap-3 pt-2 border-t border-slate-100">
-                          <div className="p-1.5 bg-white border border-slate-200 rounded-xl shrink-0">
+                          <div className="qr-keep-light p-1.5 bg-white border border-slate-200 rounded-xl shrink-0">
                             <QRCodeSVG
                               value={`${window.location.origin}/?code=${generatedCode}`}
                               size={72}
@@ -3536,6 +4111,16 @@ export default function App() {
                             </div>
                           </div>
                         </div>
+
+                        <motion.button
+                          type="button"
+                          whileTap={{ scale: 0.97 }}
+                          onClick={() => navigateToScreen('sitter-view', 1)}
+                          className="w-full py-2 px-3 rounded-xl bg-[#0d5c46]/10 hover:bg-[#0d5c46]/15 border border-[#0d5c46]/25 text-[#0d5c46] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <span>Preview Sitter Card</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </motion.button>
                       </motion.div>
                     )}
 
@@ -3544,15 +4129,15 @@ export default function App() {
                       whileTap={{ scale: 0.97 }}
                       disabled={isGeneratingCode}
                       onClick={handleGenerateSitterCode}
-                      className="w-full py-2.5 px-4 rounded-xl bg-accent-gradient hover:brightness-95 disabled:opacity-60 text-(--cs-on-accent) text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#0d5c46] hover:bg-[#0a4836] disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
                       <KeyRound className="w-4 h-4" />
                       <span>
                         {isGeneratingCode
-                          ? 'Generating Sitter Code...'
+                          ? 'Generating Critter Code...'
                           : generatedCode
-                            ? 'Update Sitter Code'
-                            : 'Generate Sitter Code'}
+                            ? 'Update Critter Code'
+                            : 'Generate Critter Code'}
                       </span>
                     </motion.button>
 
@@ -3564,7 +4149,7 @@ export default function App() {
                       }
                       className="w-full py-2.5 px-3 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-slate-800 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                     >
-                      <ImageIcon className="w-3.5 h-3.5 text-(--cs-accent)" />
+                      <ImageIcon className="w-3.5 h-3.5 text-[#0d5c46]" />
                       Save Image
                     </motion.button>
 
@@ -3580,7 +4165,7 @@ export default function App() {
                           onClick={handleSaveBackupToPhone}
                           className="py-2 px-2.5 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-slate-700 text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          <Download className="w-3.5 h-3.5 text-(--cs-accent)" />
+                          <Download className="w-3.5 h-3.5 text-[#0d5c46]" />
                           Save My Pets
                         </motion.button>
                         <motion.button
@@ -3589,12 +4174,12 @@ export default function App() {
                           onClick={() => backupFileInputRef.current?.click()}
                           className="py-2 px-2.5 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-slate-700 text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          <Upload className="w-3.5 h-3.5 text-(--cs-accent)" />
+                          <Upload className="w-3.5 h-3.5 text-[#0d5c46]" />
                           Bring Back Pets
                         </motion.button>
                       </div>
                       {backupStatusMessage && (
-                        <p className="text-[11px] text-(--cs-accent) font-medium text-center">
+                        <p className="text-[11px] text-[#0d5c46] font-medium text-center">
                           {backupStatusMessage}
                         </p>
                       )}
@@ -3651,10 +4236,7 @@ export default function App() {
                         pet.breed,
                         pet.sexStatus,
                         pet.weightLbs
-                          ? formatWeightWithKg(
-                              pet.weightLbs,
-                              pet.weightUnit || 'lbs'
-                            )
+                          ? formatWeightWithKg(pet.weightLbs, 'kg')
                           : '',
                       ]
                         .filter(Boolean)
@@ -3678,7 +4260,7 @@ export default function App() {
                                     if (cId) setActiveCircleId(cId);
                                     openPhotoSourceMenu();
                                   }}
-                                  className="w-11 h-11 rounded-full bg-(--cs-accent) text-(--cs-on-accent) flex items-center justify-center overflow-hidden border border-slate-200 shrink-0 cursor-pointer"
+                                  className="w-11 h-11 rounded-full bg-[#0d5c46] text-white flex items-center justify-center overflow-hidden border border-slate-200 shrink-0 cursor-pointer"
                                   title="Change photo"
                                 >
                                   {pet.photoUrl ? (
@@ -3700,7 +4282,7 @@ export default function App() {
                                   className="w-11 h-11 rounded-full object-cover border border-slate-200 shrink-0"
                                 />
                               ) : (
-                                <div className="w-11 h-11 rounded-full bg-(--cs-accent) text-(--cs-on-accent) text-sm font-bold flex items-center justify-center shrink-0">
+                                <div className="w-11 h-11 rounded-full bg-[#0d5c46] text-white text-sm font-bold flex items-center justify-center shrink-0">
                                   {(pet.name || 'P').slice(0, 1).toUpperCase()}
                                 </div>
                               )}
@@ -3775,7 +4357,7 @@ export default function App() {
                                           }))
                                         }
                                         placeholder="Pet name"
-                                        className="w-full px-2 py-1 text-xs font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-(--cs-accent)"
+                                        className="w-full px-2 py-1 text-xs font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
                                       />
                                       <div className="grid grid-cols-3 gap-1">
                                         <input
@@ -3789,7 +4371,7 @@ export default function App() {
                                             }))
                                           }
                                           placeholder="Age"
-                                          className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-(--cs-accent)"
+                                          className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#0d5c46]"
                                         />
                                         <input
                                           type="text"
@@ -3804,9 +4386,9 @@ export default function App() {
                                             }))
                                           }
                                           placeholder="Breed"
-                                          className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-(--cs-accent)"
+                                          className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#0d5c46]"
                                         />
-                                        <div className="flex items-center bg-slate-50 border border-slate-200 rounded overflow-hidden focus-within:border-(--cs-accent)">
+                                        <div className="flex items-center bg-slate-50 border border-slate-200 rounded overflow-hidden focus-within:border-[#0d5c46]">
                                           <input
                                             type="text"
                                             inputMode="decimal"
@@ -3823,21 +4405,9 @@ export default function App() {
                                             placeholder="Wt"
                                             className="w-full min-w-0 px-1.5 py-0.5 text-[11px] font-mono text-slate-600 bg-transparent focus:outline-none"
                                           />
-                                          <select
-                                            value={pet.weightUnit || 'lbs'}
-                                            onChange={(e) =>
-                                              updatePetBySlot(slotIdx, (p) => ({
-                                                ...p,
-                                                weightUnit: e.target
-                                                  .value as WeightUnit,
-                                              }))
-                                            }
-                                            aria-label="Weight unit"
-                                            className="pr-1 py-0.5 text-[10px] font-semibold text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-                                          >
-                                            <option value="lbs">lbs</option>
-                                            <option value="oz">oz</option>
-                                          </select>
+                                          <span className="pr-1.5 py-0.5 text-[10px] font-semibold text-slate-600 shrink-0">
+                                            kg
+                                          </span>
                                         </div>
                                       </div>
                                       <div className="flex items-center justify-between pt-0.5">
@@ -3851,9 +4421,9 @@ export default function App() {
                                             }))
                                           }
                                           aria-label="Sex and spay/neuter status"
-                                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer focus:outline-none focus:border-(--cs-accent) ${
+                                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer focus:outline-none focus:border-[#0d5c46] ${
                                             pet.sexStatus
-                                              ? 'bg-(--cs-accent)/10 text-(--cs-accent) border-(--cs-accent)/30'
+                                              ? 'bg-[#0d5c46]/10 text-[#0d5c46] border-[#0d5c46]/30'
                                               : 'bg-slate-50 text-slate-500 border-slate-200'
                                           }`}
                                         >
@@ -3863,14 +4433,6 @@ export default function App() {
                                           <option value="F-Spayed">F-Spayed</option>
                                           <option value="F-Intact">F-Intact</option>
                                         </select>
-                                        {pet.weightLbs.trim() && (
-                                          <span className="text-[10px] font-mono text-slate-500">
-                                            {formatWeightWithKg(
-                                              pet.weightLbs,
-                                              pet.weightUnit || 'lbs'
-                                            )}
-                                          </span>
-                                        )}
                                       </div>
                                     </div>
                                   )}
@@ -3893,7 +4455,7 @@ export default function App() {
                                               }))
                                             }
                                             placeholder="Add feeding instructions"
-                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                           />
                                         ) : (
                                           <span>{pet.feeding}</span>
@@ -3917,7 +4479,7 @@ export default function App() {
                                               }))
                                             }
                                             placeholder="Add medication instructions"
-                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                           />
                                         ) : (
                                           <span>{pet.meds}</span>
@@ -3941,7 +4503,7 @@ export default function App() {
                                               }))
                                             }
                                             placeholder="Add walk instructions"
-                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                           />
                                         ) : (
                                           <span>{pet.walks}</span>
@@ -3965,7 +4527,7 @@ export default function App() {
                                               }))
                                             }
                                             placeholder="Add quirks & comfort notes"
-                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                            className="w-full p-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                           />
                                         ) : (
                                           <span>{pet.quirks}</span>
@@ -3994,7 +4556,7 @@ export default function App() {
                                                   )
                                                 }
                                                 placeholder="Vet name"
-                                                className="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                                className="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                               />
                                               <input
                                                 type="tel"
@@ -4014,7 +4576,7 @@ export default function App() {
                                                   )
                                                 }
                                                 placeholder="(555) 123-4567"
-                                                className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                                className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                               />
                                             </div>
                                             <div className="grid grid-cols-2 gap-1.5">
@@ -4032,7 +4594,7 @@ export default function App() {
                                                   )
                                                 }
                                                 placeholder="After-hours ER"
-                                                className="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                                className="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                               />
                                               <input
                                                 type="tel"
@@ -4052,7 +4614,7 @@ export default function App() {
                                                   )
                                                 }
                                                 placeholder="(555) 123-4567"
-                                                className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                                className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                               />
                                             </div>
                                             <div className="grid grid-cols-2 gap-1.5">
@@ -4072,7 +4634,7 @@ export default function App() {
                                                   )
                                                 }
                                                 placeholder="Backup contact"
-                                                className="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                                className="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                               />
                                               <input
                                                 type="tel"
@@ -4092,7 +4654,7 @@ export default function App() {
                                                   )
                                                 }
                                                 placeholder="(555) 123-4567"
-                                                className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                                className="px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                               />
                                             </div>
                                           </div>
@@ -4106,7 +4668,7 @@ export default function App() {
                                                   )}`}
                                                   target="_blank"
                                                   rel="noopener noreferrer"
-                                                  className="underline text-(--cs-accent) font-semibold inline-flex items-center gap-0.5"
+                                                  className="underline text-[#0d5c46] font-semibold inline-flex items-center gap-0.5"
                                                 >
                                                   <MapPin className="w-3 h-3 shrink-0" />
                                                   {pet.vetName}
@@ -4125,7 +4687,7 @@ export default function App() {
                                                   )}`}
                                                   target="_blank"
                                                   rel="noopener noreferrer"
-                                                  className="underline text-(--cs-accent) font-semibold inline-flex items-center gap-0.5"
+                                                  className="underline text-[#0d5c46] font-semibold inline-flex items-center gap-0.5"
                                                 >
                                                   <MapPin className="w-3 h-3 shrink-0" />
                                                   {pet.erHospital}
@@ -4165,7 +4727,7 @@ export default function App() {
                                               }))
                                             }
                                             placeholder="Add emergency authorization note"
-                                            className="w-full p-2 text-xs bg-white/90 border border-amber-300 rounded-lg focus:outline-none focus:border-(--cs-accent)"
+                                            className="w-full p-2 text-xs bg-white/90 border border-amber-300 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                                           />
                                         ) : (
                                           <span>{pet.emergencyAuth}</span>
@@ -4199,7 +4761,7 @@ export default function App() {
                                                   })
                                                 )
                                               }
-                                              className="text-[11px] font-semibold text-(--cs-accent) hover:underline cursor-pointer"
+                                              className="text-[11px] font-semibold text-[#0d5c46] hover:underline cursor-pointer"
                                             >
                                               + Add
                                             </button>
@@ -4297,10 +4859,10 @@ export default function App() {
                                             )}`
                                           : undefined
                                       }
-                                      className={`py-2.5 px-2.5 rounded-xl text-(--cs-on-accent) text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                                      className={`py-2.5 px-2.5 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
                                         pet.vetPhone
-                                          ? 'bg-(--cs-accent) hover:bg-(--cs-accent-hover) cursor-pointer'
-                                          : 'bg-(--cs-accent)/50 cursor-default'
+                                          ? 'bg-[#0d5c46] hover:bg-[#0a4836] cursor-pointer'
+                                          : 'bg-[#0d5c46]/50 cursor-default'
                                       }`}
                                     >
                                       <Phone className="w-3.5 h-3.5 shrink-0" />
@@ -4316,7 +4878,7 @@ export default function App() {
                                             )}`
                                           : undefined
                                       }
-                                      className={`py-2.5 px-2.5 rounded-xl text-(--cs-on-accent) text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                                      className={`py-2.5 px-2.5 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
                                         pet.ownerPhone
                                           ? 'bg-slate-900 hover:bg-slate-800 cursor-pointer'
                                           : 'bg-slate-900/50 cursor-default'
@@ -4334,7 +4896,7 @@ export default function App() {
                                           /[^0-9+]/g,
                                           ''
                                         )}`}
-                                        className="py-2.5 px-2.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-(--cs-on-accent) text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                                        className="py-2.5 px-2.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                                       >
                                         <Phone className="w-3.5 h-3.5 shrink-0" />
                                         <span className="truncate">
@@ -4369,7 +4931,7 @@ export default function App() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setShowPhotoMenu(false)}
-              className="no-print absolute inset-0 bg-black/45 z-30 flex items-end justify-center p-4"
+              className="no-print fixed inset-0 bg-black/45 z-30 flex items-end justify-center px-4 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))]"
             >
               <motion.div
                 initial={{ y: 120, opacity: 0, scale: 0.96 }}
@@ -4382,7 +4944,7 @@ export default function App() {
                   mass: 0.8,
                 }}
                 onClick={(e) => e.stopPropagation()}
-                className="w-full bg-white rounded-3xl p-4 shadow-xl space-y-2.5 border border-slate-200"
+                className="w-full max-w-[448px] bg-white rounded-3xl p-4 shadow-xl space-y-2.5 border border-slate-200"
               >
                 <div className="flex items-center justify-between px-1 pb-1">
                   <span className="text-xs font-bold text-slate-900">
@@ -4404,7 +4966,7 @@ export default function App() {
                   whileTap={{ scale: 0.96 }}
                   transition={{ type: 'spring', stiffness: 420, damping: 22 }}
                   onClick={() => startLiveCamera('environment')}
-                  className="w-full py-3 px-4 rounded-2xl bg-accent-gradient hover:brightness-95 text-(--cs-on-accent) text-xs font-semibold flex items-center justify-center gap-2.5 cursor-pointer"
+                  className="w-full py-3 px-4 rounded-2xl bg-[#0d5c46] hover:bg-[#0a4836] text-white text-xs font-semibold flex items-center justify-center gap-2.5 cursor-pointer"
                 >
                   <Camera className="w-4 h-4" />
                   Take a photo now
@@ -4420,7 +4982,7 @@ export default function App() {
                   }}
                   className="w-full py-3 px-4 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold flex items-center justify-center gap-2.5 cursor-pointer"
                 >
-                  <ImageIcon className="w-4 h-4 text-(--cs-accent)" />
+                  <ImageIcon className="w-4 h-4 text-[#0d5c46]" />
                   Choose from gallery
                 </motion.button>
               </motion.div>
@@ -4442,7 +5004,7 @@ export default function App() {
                 stiffness: 360,
                 damping: 28,
               }}
-              className="no-print absolute inset-0 bg-neutral-950 z-40 flex flex-col justify-between p-5 text-(--cs-on-accent)"
+              className="no-print fixed inset-0 bg-neutral-950 z-40 flex flex-col justify-between px-5 pt-[calc(1.25rem+env(safe-area-inset-top,0px))] pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] text-white"
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold tracking-tight text-neutral-200">
@@ -4453,7 +5015,7 @@ export default function App() {
                     type="button"
                     whileTap={{ scale: 0.9 }}
                     onClick={handleFlipCamera}
-                    className="p-2 rounded-full bg-neutral-800 hover:bg-neutral-700 text-(--cs-on-accent) cursor-pointer"
+                    className="p-2 rounded-full bg-neutral-800 hover:bg-neutral-700 text-white cursor-pointer"
                     title="Flip camera"
                     aria-label="Flip camera"
                   >
@@ -4463,7 +5025,7 @@ export default function App() {
                     type="button"
                     whileTap={{ scale: 0.9 }}
                     onClick={stopLiveCamera}
-                    className="p-2 rounded-full bg-neutral-800 hover:bg-neutral-700 text-(--cs-on-accent) cursor-pointer"
+                    className="p-2 rounded-full bg-neutral-800 hover:bg-neutral-700 text-white cursor-pointer"
                     title="Cancel"
                     aria-label="Close camera"
                   >
@@ -4496,8 +5058,8 @@ export default function App() {
                   aria-label="Capture photo"
                   className="w-16 h-16 rounded-full bg-white p-1.5 shadow-lg flex items-center justify-center cursor-pointer"
                 >
-                  <span className="w-full h-full rounded-full bg-(--cs-accent) flex items-center justify-center">
-                    <Camera className="w-6 h-6 text-(--cs-on-accent)" />
+                  <span className="w-full h-full rounded-full bg-[#0d5c46] flex items-center justify-center">
+                    <Camera className="w-6 h-6 text-white" />
                   </span>
                 </motion.button>
               </div>

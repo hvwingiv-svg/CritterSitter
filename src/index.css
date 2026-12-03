@@ -1,62 +1,20 @@
 @import "tailwindcss";
-@import "./tokens.css";
-
-/* Every Tailwind color the app uses points at a named color from
-   design/tokens.json (via src/tokens.css), so the design and the app share
-   one palette. Use these Tailwind names or bg-(--cs-*) in new code; never a
-   raw hex value. */
-@theme inline {
-  --color-white: var(--cs-surface);
-  --color-black: var(--cs-scrim);
-  --color-slate-50: var(--cs-surface-subtle);
-  --color-slate-100: var(--cs-surface-muted);
-  --color-slate-200: var(--cs-line);
-  --color-slate-300: var(--cs-line-strong);
-  --color-slate-400: var(--cs-ink-faint);
-  --color-slate-500: var(--cs-ink-muted);
-  --color-slate-600: var(--cs-ink-4);
-  --color-slate-700: var(--cs-ink-3);
-  --color-slate-800: var(--cs-ink-2);
-  --color-slate-900: var(--cs-ink);
-  --color-neutral-200: var(--cs-chrome-text);
-  --color-neutral-300: var(--cs-chrome-text-2);
-  --color-neutral-700: var(--cs-camera-control);
-  --color-neutral-800: var(--cs-chrome-surface);
-  --color-neutral-900: var(--cs-camera-surface);
-  --color-neutral-950: var(--cs-camera-bg);
-  --color-red-50: var(--cs-danger-bg);
-  --color-red-200: var(--cs-danger-line);
-  --color-red-400: var(--cs-danger-soft);
-  --color-red-600: var(--cs-danger);
-  --color-red-700: var(--cs-danger-hover);
-  --color-red-900: var(--cs-danger-ink);
-  --color-amber-50: var(--cs-warning-bg);
-  --color-amber-200: var(--cs-warning-line-soft);
-  --color-amber-300: var(--cs-warning-line);
-  --color-amber-700: var(--cs-warning-ink-muted);
-  --color-amber-800: var(--cs-warning-ink-soft);
-  --color-amber-900: var(--cs-warning-ink);
-  --color-amber-950: var(--cs-warning-ink-strong);
-}
-
-/* Primary action buttons: top-to-bottom gradient between two named colors. */
-@utility bg-accent-gradient {
-  background-image: linear-gradient(180deg, var(--cs-accent-gradient-top), var(--cs-accent-gradient-bottom));
-}
 
 @layer base {
   html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html,
   body {
     font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-    color: var(--cs-ink);
-    background-color: var(--cs-app-bg);
+    color: #0f172a;
+    background-color: #f7f8f7;
     -webkit-font-smoothing: antialiased;
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior-y: none;
-    padding-top: env(safe-area-inset-top, 0px);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-    padding-left: env(safe-area-inset-left, 0px);
-    padding-right: env(safe-area-inset-right, 0px);
   }
 
   input,
@@ -89,9 +47,178 @@
   backface-visibility: hidden;
 }
 
+.paw-stage-touch,
+.paw-stage-touch * {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: none;
+}
+
+/* Late-night Dark Mode theme */
+html.dark {
+  color-scheme: dark;
+}
+
+html.dark,
+html.dark body {
+  background-color: #0f1412;
+  color: #f1f5f9;
+}
+
+html.dark .bg-\[\#f7f8f7\] {
+  background-color: #0f1412;
+}
+
+html.dark .bg-white,
+html.dark .bg-white\/90 {
+  background-color: #18201d;
+}
+
+html.dark .qr-keep-light {
+  background-color: #ffffff !important;
+  border-color: #33423c !important;
+}
+
+html.dark .bg-slate-50 {
+  background-color: #212b27;
+}
+
+html.dark .bg-slate-100,
+html.dark .bg-slate-200\/80 {
+  background-color: #26322d;
+}
+
+html.dark .hover\:bg-slate-200:hover,
+html.dark .hover\:bg-slate-300\/80:hover {
+  background-color: #31403a;
+}
+
+html.dark .bg-amber-50\/80,
+html.dark .bg-amber-50 {
+  background-color: #2c2416;
+}
+
+html.dark .border-amber-200\/80,
+html.dark .border-amber-200,
+html.dark .border-amber-300 {
+  border-color: #5c4824;
+}
+
+html.dark .bg-red-50,
+html.dark .bg-red-50\/90 {
+  background-color: #2c1719;
+}
+
+html.dark .hover\:bg-red-50:hover {
+  background-color: #3a1d20;
+}
+
+html.dark .border-red-200 {
+  border-color: #6b252b;
+}
+
+html.dark input,
+html.dark textarea,
+html.dark select {
+  color: #f1f5f9;
+}
+
+html.dark .text-red-900,
+html.dark .text-red-700,
+html.dark .hover\:text-red-700:hover {
+  color: #fecaca;
+}
+
+html.dark .text-red-600,
+html.dark .hover\:text-red-600:hover {
+  color: #f87171;
+}
+
+html.dark .text-\[\#0d5c46\] {
+  color: #34d399;
+}
+
+html.dark .bg-\[\#0d5c46\]\/10 {
+  background-color: rgba(52, 211, 153, 0.14);
+}
+
+html.dark .bg-\[\#0d5c46\]\/15,
+html.dark .hover\:bg-\[\#0d5c46\]\/15:hover {
+  background-color: rgba(52, 211, 153, 0.2);
+}
+
+html.dark .hover\:bg-\[\#0d5c46\]\/20:hover {
+  background-color: rgba(52, 211, 153, 0.26);
+}
+
+html.dark .border-\[\#0d5c46\]\/25,
+html.dark .border-\[\#0d5c46\]\/30 {
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-200\/80,
+html.dark .border-slate-300,
+html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #2b3833;
+}
+
+html.dark .border-white {
+  border-color: #2b3833;
+}
+
+html.dark .text-slate-900,
+html.dark .hover\:text-slate-900:hover,
+html.dark .text-\[\#111827\] {
+  color: #f1f5f9;
+}
+
+html.dark .text-slate-800 {
+  color: #e2e8f0;
+}
+
+html.dark .text-slate-700 {
+  color: #cbd5e1;
+}
+
+html.dark .text-slate-600 {
+  color: #b4c5be;
+}
+
+html.dark .text-slate-500,
+html.dark .text-slate-400 {
+  color: #9db0a8;
+}
+
+html.dark .text-amber-700,
+html.dark .text-amber-800,
+html.dark .hover\:text-amber-800:hover {
+  color: #fcd34d;
+}
+
+html.dark .text-amber-900,
+html.dark .text-amber-950 {
+  color: #fde68a;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #7c9189;
+}
+
+html.dark select option {
+  background-color: #18201d;
+  color: #f1f5f9;
+}
+
 @media print {
+  html.dark,
+  html.dark body,
   body {
     background-color: #ffffff !important;
+    color: #0f172a !important;
   }
   .no-print {
     display: none !important;

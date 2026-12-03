@@ -1,0 +1,96 @@
+{
+  "entities": {
+    "SitterCodeCard": {
+      "title": "SitterCodeCard",
+      "description": "A shared pet care card snapshot addressed by a 6-character Critter Code, read-only for sitters who possess the exact code.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$",
+          "description": "6-character uppercase Critter Code matching the document ID."
+        },
+        "snapshot": {
+          "type": "object",
+          "description": "Sanitized shared pet card snapshot containing pets (0 when revoked, 1-10 when active) and included section flags."
+        },
+        "revoked": {
+          "type": "boolean",
+          "description": "Terminal flag set to true when the owner rotates away from this Critter Code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this Critter Code was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this Critter Code was last updated or revoked."
+        }
+      },
+      "required": ["code", "snapshot", "revoked", "createdAt", "updatedAt"]
+    },
+    "SitterCodeLock": {
+      "title": "SitterCodeLock",
+      "description": "Unreadable write-lock document storing a rotating 256-bit random capability token so only the owner device can update or revoke a Critter Code without requiring sign-in.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$",
+          "description": "6-character uppercase Critter Code matching the document ID."
+        },
+        "secretToken": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Current 256-bit hex capability secret held only by the owner device."
+        },
+        "prevSecretToken": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^([a-f0-9]{64})?$",
+          "description": "Previous capability secret presented on update to prove ownership against existing secretToken."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the lock was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated atomically in the same batch as sitterCodes/{code}."
+        }
+      },
+      "required": [
+        "code",
+        "secretToken",
+        "prevSecretToken",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/sitterCodes/{code}": {
+      "schema": {
+        "$ref": "#/entities/SitterCodeCard"
+      },
+      "description": "Persistent shared pet cards keyed by 6-character Critter Code."
+    },
+    "/sitterCodeLocks/{code}": {
+      "schema": {
+        "$ref": "#/entities/SitterCodeLock"
+      },
+      "description": "Unreadable per-code capability locks enforcing zero-login owner-only updates and code rotation."
+    }
+  }
+}
