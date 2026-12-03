@@ -49,6 +49,7 @@ import {
   ShareConfig,
   SharedSnapshot,
 } from './types';
+import { BreedAutocompleteInput } from './components/BreedAutocompleteInput';
 import { CrossStreetMapPicker } from './components/CrossStreetMapPicker';
 import {
   loadCritterCodeFromFirestore,
@@ -2606,14 +2607,12 @@ export default function App() {
                             placeholder="Age"
                             className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
                           />
-                          <input
-                            type="text"
-                            enterKeyHint="done"
+                          <BreedAutocompleteInput
                             value={currentPet.breed}
-                            onChange={(e) =>
+                            onChange={(breed) =>
                               updateCurrentPet((p) => ({
                                 ...p,
-                                breed: filterNameInput(e.target.value),
+                                breed,
                               }))
                             }
                             placeholder="Breed"
@@ -3898,14 +3897,12 @@ export default function App() {
                           placeholder="Age"
                           className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                         />
-                        <input
-                          type="text"
-                          enterKeyHint="done"
+                        <BreedAutocompleteInput
                           value={currentPet.breed}
-                          onChange={(e) =>
+                          onChange={(breed) =>
                             updateCurrentPet((p) => ({
                               ...p,
-                              breed: filterNameInput(e.target.value),
+                              breed,
                             }))
                           }
                           placeholder="Breed"
@@ -4458,16 +4455,12 @@ export default function App() {
                                           placeholder="Age"
                                           className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#0d5c46]"
                                         />
-                                        <input
-                                          type="text"
-                                          enterKeyHint="done"
+                                        <BreedAutocompleteInput
                                           value={pet.breed}
-                                          onChange={(e) =>
+                                          onChange={(breed) =>
                                             updatePetBySlot(slotIdx, (p) => ({
                                               ...p,
-                                              breed: filterNameInput(
-                                                e.target.value
-                                              ),
+                                              breed,
                                             }))
                                           }
                                           placeholder="Breed"

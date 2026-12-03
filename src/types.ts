@@ -69,6 +69,14 @@ export function filterNameInput(raw: string): string {
 }
 
 /**
+ * Allows letters, spaces, hyphens, apostrophes, periods, and parentheses for breed names
+ * (e.g., "Poodle (Toy)", "Cocker Spaniel (American)").
+ */
+export function filterBreedInput(raw: string): string {
+  return raw.replace(/[^\p{L}\s'.()-]/gu, '').slice(0, 60);
+}
+
+/**
  * Allows alphanumeric characters and hyphens (auto-uppercased, max 15 chars) for microchip numbers.
  */
 export function filterChipInput(raw: string): string {

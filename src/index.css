@@ -80,7 +80,8 @@ html.dark .qr-keep-light {
   border-color: #33423c !important;
 }
 
-html.dark .bg-slate-50 {
+html.dark .bg-slate-50,
+html.dark .hover\:bg-slate-50:hover {
   background-color: #212b27;
 }
 
