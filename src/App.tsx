@@ -32,7 +32,6 @@ import {
   createEmptyPet,
   decodeSnapshotFromHash,
   exportCardAsImage,
-  filterAgeInput,
   filterChipInput,
   filterNameInput,
   filterSitterCodeInput,
@@ -49,6 +48,7 @@ import {
   ShareConfig,
   SharedSnapshot,
 } from './types';
+import { AgeInput } from './components/AgeInput';
 import { BreedAutocompleteInput } from './components/BreedAutocompleteInput';
 import { CrossStreetMapPicker } from './components/CrossStreetMapPicker';
 import {
@@ -2593,19 +2593,18 @@ export default function App() {
                           placeholder="Pet name"
                           className="w-full px-2.5 py-1 text-sm font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                         />
-                        <div className="grid grid-cols-3 gap-1">
-                          <input
-                            type="text"
-                            enterKeyHint="done"
+                        <div className="grid grid-cols-[minmax(0,1.25fr)_minmax(0,1.05fr)_minmax(0,0.8fr)] gap-1">
+                          <AgeInput
                             value={currentPet.age}
-                            onChange={(e) =>
+                            onChange={(age) =>
                               updateCurrentPet((p) => ({
                                 ...p,
-                                age: filterAgeInput(e.target.value),
+                                age,
                               }))
                             }
-                            placeholder="Age"
-                            className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
+                            roundedClassName="rounded-md"
+                            inputClassName="px-1.5 py-1 text-[11px]"
+                            selectClassName="pl-1 pr-3.5 py-1 text-[10px]"
                           />
                           <BreedAutocompleteInput
                             value={currentPet.breed}
@@ -3883,19 +3882,18 @@ export default function App() {
                         placeholder="Pet name"
                         className="w-full px-2.5 py-1 text-center text-base font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                       />
-                      <div className="grid grid-cols-3 gap-1.5">
-                        <input
-                          type="text"
-                          enterKeyHint="done"
+                      <div className="grid grid-cols-[minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,0.8fr)] gap-1.5">
+                        <AgeInput
                           value={currentPet.age}
-                          onChange={(e) =>
+                          onChange={(age) =>
                             updateCurrentPet((p) => ({
                               ...p,
-                              age: filterAgeInput(e.target.value),
+                              age,
                             }))
                           }
-                          placeholder="Age"
-                          className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
+                          roundedClassName="rounded-lg"
+                          inputClassName="px-2 py-1 text-center text-xs"
+                          selectClassName="pl-1 pr-4 py-1 text-[11px]"
                         />
                         <BreedAutocompleteInput
                           value={currentPet.breed}
@@ -4441,19 +4439,18 @@ export default function App() {
                                         placeholder="Pet name"
                                         className="w-full px-2 py-1 text-xs font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
                                       />
-                                      <div className="grid grid-cols-3 gap-1">
-                                        <input
-                                          type="text"
-                                          enterKeyHint="done"
+                                      <div className="grid grid-cols-[minmax(0,1.25fr)_minmax(0,1.05fr)_minmax(0,0.8fr)] gap-1">
+                                        <AgeInput
                                           value={pet.age}
-                                          onChange={(e) =>
+                                          onChange={(age) =>
                                             updatePetBySlot(slotIdx, (p) => ({
                                               ...p,
-                                              age: filterAgeInput(e.target.value),
+                                              age,
                                             }))
                                           }
-                                          placeholder="Age"
-                                          className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#0d5c46]"
+                                          roundedClassName="rounded"
+                                          inputClassName="px-1.5 py-0.5 text-[11px] text-slate-600"
+                                          selectClassName="pl-1 pr-3.5 py-0.5 text-[10px]"
                                         />
                                         <BreedAutocompleteInput
                                           value={pet.breed}

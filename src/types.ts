@@ -53,6 +53,39 @@ export function filterWeightInput(raw: string): string {
   return normalized.slice(0, 6);
 }
 
+export type AgeUnit = 'years' | 'months';
+
+/**
+ * Allows only 1 or 2 digits representing 1–99 (no letters, no leading zeros like 0, 01, 02, 03).
+ */
+export function filterAgeNumberInput(raw: string): string {
+  return raw.replace(/\D/g, '').replace(/^0+/, '').slice(0, 2);
+}
+
+/**
+ * Parses a stored age string (e.g., "7 years", "6 months", or legacy "3 yrs") into number + unit.
+ */
+export function parseAgeValue(raw: string): { num: string; unit: AgeUnit } {
+  const trimmed = (raw || '').trim();
+  const unit: AgeUnit = /\bmo(n|nth|nths|s)?\b/i.test(trimmed)
+    ? 'months'
+    : 'years';
+  const num = filterAgeNumberInput(trimmed);
+  return { num, unit };
+}
+
+/**
+ * Formats a 1–2 digit age number and unit into the stored pet.age string.
+ */
+export function formatAgeValue(num: string, unit: AgeUnit): string {
+  const cleanNum = filterAgeNumberInput(num);
+  if (!cleanNum) return '';
+  if (unit === 'months') {
+    return cleanNum === '1' ? '1 month' : `${cleanNum} months`;
+  }
+  return cleanNum === '1' ? '1 year' : `${cleanNum} years`;
+}
+
 /**
  * Allows digits, letters, spaces, '.', '/', and '-' for age fields (e.g., "3", "2 yrs", "6 mos", "1.5").
  */
