@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">CritterSitter</string>
+    <string name="title_activity_main">CritterSitter</string>
+    <string name="package_name">com.crittersitter.app</string>
+    <string name="custom_url_scheme">com.crittersitter.app</string>
+</resources>
