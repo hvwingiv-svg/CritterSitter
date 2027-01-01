@@ -1,5 +1,52 @@
 export type WeightUnit = 'kg';
 
+export const PET_SPECIES_LIST = [
+  'Cat',
+  'Dog',
+  'Fish',
+  'Bird',
+  'Rabbit',
+  'Hamster',
+  'Guinea Pig',
+  'Turtle',
+  'Snake',
+  'Lizard',
+  'Ferret',
+  'Gerbil',
+  'Mouse',
+  'Rat',
+  'Chinchilla',
+] as const;
+
+export type PetSpecies = '' | (typeof PET_SPECIES_LIST)[number];
+
+export const VACCINES_BY_SPECIES: Partial<Record<Exclude<PetSpecies, ''>, string[]>> = {
+  Dog: [
+    'Rabies',
+    'DHPP / DA2PP (Distemper, Parvo)',
+    'Bordetella (Kennel Cough)',
+    'Leptospirosis',
+    'Lyme Disease',
+    'Canine Influenza (H3N2/H3N8)',
+    'Parainfluenza',
+  ],
+  Cat: [
+    'Rabies',
+    'FVRCP (Distemper)',
+    'FeLV (Feline Leukemia)',
+    'FIV',
+    'Bordetella',
+    'Chlamydophila',
+  ],
+  Rabbit: ['RHDV2', 'Myxomatosis'],
+  Ferret: ['Rabies', 'Canine Distemper'],
+};
+
+export function speciesNeedsVaccines(species: PetSpecies): boolean {
+  if (!species) return true;
+  return Boolean(VACCINES_BY_SPECIES[species]?.length);
+}
+
 export type SexStatus =
   | ''
   | 'M-Neutered'
@@ -63,27 +110,57 @@ export function filterAgeNumberInput(raw: string): string {
 }
 
 /**
- * Parses a stored age string (e.g., "7 years", "6 months", or legacy "3 yrs") into number + unit.
+ * Allows only 1 or 2 digits representing 1–11 months (no letters, no leading zeros).
  */
-export function parseAgeValue(raw: string): { num: string; unit: AgeUnit } {
-  const trimmed = (raw || '').trim();
-  const unit: AgeUnit = /\bmo(n|nth|nths|s)?\b/i.test(trimmed)
-    ? 'months'
-    : 'years';
-  const num = filterAgeNumberInput(trimmed);
-  return { num, unit };
+export function filterAgeMonthsInput(raw: string): string {
+  const digits = raw.replace(/\D/g, '').replace(/^0+/, '').slice(0, 2);
+  if (!digits) return '';
+  const n = Number(digits);
+  return n > 11 ? '11' : digits;
 }
 
 /**
- * Formats a 1–2 digit age number and unit into the stored pet.age string.
+ * Parses a stored age string (e.g., "1 year 3 months", "7 years", "6 months", or legacy "3 yrs" / "18 months") into years + months.
  */
-export function formatAgeValue(num: string, unit: AgeUnit): string {
-  const cleanNum = filterAgeNumberInput(num);
-  if (!cleanNum) return '';
-  if (unit === 'months') {
-    return cleanNum === '1' ? '1 month' : `${cleanNum} months`;
+export function parseAgeValue(raw: string): { years: string; months: string } {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return { years: '', months: '' };
+
+  const yearsMatch = trimmed.match(/(\d+)\s*(?:y|yr|yrs|year|years)\b/i);
+  const monthsMatch = trimmed.match(/(\d+)\s*(?:mo|mos|mon|month|months)\b/i);
+
+  let y = yearsMatch ? parseInt(yearsMatch[1], 10) : 0;
+  let m = monthsMatch ? parseInt(monthsMatch[1], 10) : 0;
+
+  if (!yearsMatch && !monthsMatch) {
+    const fallback = filterAgeNumberInput(trimmed);
+    return { years: fallback, months: '' };
   }
-  return cleanNum === '1' ? '1 year' : `${cleanNum} years`;
+
+  if (m >= 12) {
+    y += Math.floor(m / 12);
+    m = m % 12;
+  }
+
+  const years = y > 0 ? String(Math.min(y, 99)) : '';
+  const months = m > 0 ? String(m) : '';
+  return { years, months };
+}
+
+/**
+ * Formats years (1–99) and months (1–11) into the stored pet.age string.
+ */
+export function formatAgeValue(years: string, months: string): string {
+  const cleanYears = filterAgeNumberInput(years);
+  const cleanMonths = filterAgeMonthsInput(months);
+  const parts: string[] = [];
+  if (cleanYears) {
+    parts.push(cleanYears === '1' ? '1 year' : `${cleanYears} years`);
+  }
+  if (cleanMonths) {
+    parts.push(cleanMonths === '1' ? '1 month' : `${cleanMonths} months`);
+  }
+  return parts.join(' ');
 }
 
 /**
@@ -147,6 +224,7 @@ export interface WeightEntry {
 export interface PetProfile {
   slotIndex: number;
   name: string;
+  species: PetSpecies;
   age: string;
   breed: string;
   sexStatus: SexStatus;
@@ -197,6 +275,7 @@ export function createEmptyPet(slotIndex: number): PetProfile {
   return {
     slotIndex,
     name: '',
+    species: '',
     age: '',
     breed: '',
     sexStatus: '',
@@ -259,6 +338,8 @@ const VALID_SEX_STATUSES: SexStatus[] = [
   'F-Intact',
 ];
 
+const VALID_SPECIES = new Set<string>(['', ...PET_SPECIES_LIST]);
+
 export function sanitizePetProfile(raw: unknown, fallbackSlot = 0): PetProfile {
   const p =
     raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -267,6 +348,8 @@ export function sanitizePetProfile(raw: unknown, fallbackSlot = 0): PetProfile {
     ? p.weightHistory.slice(0, 50)
     : [];
   const rawSex = typeof p.sexStatus === 'string' ? (p.sexStatus as SexStatus) : '';
+  const rawSpecies =
+    typeof p.species === 'string' ? (p.species as PetSpecies) : '';
 
   return {
     slotIndex:
@@ -277,6 +360,7 @@ export function sanitizePetProfile(raw: unknown, fallbackSlot = 0): PetProfile {
         ? p.slotIndex
         : fallbackSlot,
     name: cleanText(p.name, 100),
+    species: VALID_SPECIES.has(rawSpecies) ? rawSpecies : '',
     age: cleanText(p.age, 60),
     breed: cleanText(p.breed, 100),
     sexStatus: VALID_SEX_STATUSES.includes(rawSex) ? rawSex : '',

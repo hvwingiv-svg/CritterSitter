@@ -1,15 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import breedListData from '../../breed_list.json';
+import breedNamesData from '../data/breedNames.json';
 import { filterBreedInput } from '../types';
 
-const BREED_NAMES: string[] = Array.from(
-  new Set(
-    (breedListData as Array<{ name?: unknown }>)
-      .map((entry) => (typeof entry?.name === 'string' ? entry.name.trim() : ''))
-      .filter(Boolean)
-  )
-).sort((a, b) => a.localeCompare(b));
+const BREED_NAMES: string[] = breedNamesData as string[];
 
 interface BreedAutocompleteInputProps {
   value: string;

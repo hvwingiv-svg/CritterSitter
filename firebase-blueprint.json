@@ -14,7 +14,7 @@
         },
         "snapshot": {
           "type": "object",
-          "description": "Sanitized shared pet card snapshot containing pets (0 when revoked, 1-10 when active) and included section flags."
+          "description": "Sanitized shared pet card snapshot containing pets (0 when revoked, 1-10 when active; includes optional species string up to 40 chars) and included section flags."
         },
         "revoked": {
           "type": "boolean",

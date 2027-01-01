@@ -5,6 +5,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { App as CapApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   ArrowLeft,
@@ -44,13 +46,21 @@ import {
   PetProfile,
   sanitizePetProfile,
   sanitizeSnapshot,
-  SexStatus,
   ShareConfig,
   SharedSnapshot,
+  speciesNeedsVaccines,
 } from './types';
 import { AgeInput } from './components/AgeInput';
+import { AnimalTypeDropdown } from './components/AnimalTypeDropdown';
 import { BreedAutocompleteInput } from './components/BreedAutocompleteInput';
-import { CrossStreetMapPicker } from './components/CrossStreetMapPicker';
+import { SexStatusDropdown } from './components/SexStatusDropdown';
+import { VaccineDropdown } from './components/VaccineDropdown';
+
+const CrossStreetMapPicker = React.lazy(() =>
+  import('./components/CrossStreetMapPicker').then((mod) => ({
+    default: mod.CrossStreetMapPicker,
+  }))
+);
 import {
   loadCritterCodeFromFirestore,
   saveCritterCodeToFirestore,
@@ -488,8 +498,18 @@ export default function App() {
   const currentPet: PetProfile =
     activeCircle?.pet ?? createEmptyPet(activeIndex);
 
+  useEffect(() => {
+    if (currentScreen === 'pet-cards' && !currentPet.species) {
+      setNavState((prev) => {
+        const nextHistory = [...prev.history];
+        nextHistory[prev.index] = 'name-photo';
+        return { ...prev, history: nextHistory, direction: -1 };
+      });
+    }
+  }, [currentScreen, currentPet.species]);
+
   const getFallbackPrevScreen = (screen: ScreenId): ScreenId | null => {
-    if (screen === 'pet-cards' && isPetAlreadyAdded(currentPet)) {
+    if (screen === 'pet-cards' && isPetAlreadyAdded(currentPet) && currentPet.species) {
       return 'start';
     }
     return PREV_DEFAULT_SCREEN[screen];
@@ -987,6 +1007,63 @@ export default function App() {
     };
   }, []);
 
+  // Native Android hardware Back button handling via Capacitor
+  const backButtonStateRef = useRef({
+    showPhotoMenu: false,
+    isWiggling: false,
+  });
+  backButtonStateRef.current = { showPhotoMenu, isWiggling };
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let disposed = false;
+    let listenerHandle: { remove: () => Promise<void> } | null = null;
+
+    CapApp.addListener('backButton', () => {
+      if (backButtonStateRef.current.showPhotoMenu) {
+        setShowPhotoMenu(false);
+        return;
+      }
+      if (backButtonStateRef.current.isWiggling) {
+        setIsWiggling(false);
+        return;
+      }
+      setNavState((prev) => {
+        if (prev.index > 0) {
+          return {
+            ...prev,
+            index: prev.index - 1,
+            direction: -1,
+          };
+        }
+        const cur = prev.history[prev.index];
+        const fallbackPrev = PREV_DEFAULT_SCREEN[cur];
+        if (!fallbackPrev) {
+          void CapApp.exitApp();
+          return prev;
+        }
+        return {
+          history: [fallbackPrev, ...prev.history],
+          index: 0,
+          direction: -1,
+        };
+      });
+    }).then((handle) => {
+      if (disposed) {
+        void handle.remove();
+      } else {
+        listenerHandle = handle;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      if (listenerHandle) {
+        void listenerHandle.remove();
+      }
+    };
+  }, []);
+
   // Deep-link auto-import: ?code=XXXXXX bypasses welcome & code entry screens
   useEffect(() => {
     try {
@@ -1263,7 +1340,8 @@ export default function App() {
     }));
     setEditingSection(null);
     setManuallyCollapsedSections({});
-    navigateToScreen(alreadyAdded ? 'pet-cards' : 'name-photo', 1);
+    const needsSetup = !alreadyAdded || !circle.pet?.species;
+    navigateToScreen(needsSetup ? 'name-photo' : 'pet-cards', 1);
   };
 
   const handleHouseholdCirclePointerDown = (
@@ -2497,23 +2575,39 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="w-full max-w-[260px] space-y-1.5">
-                    <label className="block text-xs font-semibold text-slate-700 text-center">
-                      Pet&apos;s name
-                    </label>
-                    <input
-                      type="text"
-                      enterKeyHint="done"
-                      value={currentPet.name}
-                      onChange={(e) =>
-                        updateCurrentPet((p) => ({
-                          ...p,
-                          name: filterNameInput(e.target.value),
-                        }))
-                      }
-                      placeholder="Enter pet name"
-                      className="w-full px-4 py-2.5 text-center text-base font-semibold bg-white border border-slate-200 rounded-2xl shadow-xs focus:outline-none focus:border-[#0d5c46]"
-                    />
+                  <div className="w-full max-w-[260px] space-y-3">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-slate-700 text-center">
+                        Pet&apos;s name
+                      </label>
+                      <input
+                        type="text"
+                        enterKeyHint="done"
+                        value={currentPet.name}
+                        onChange={(e) =>
+                          updateCurrentPet((p) => ({
+                            ...p,
+                            name: filterNameInput(e.target.value),
+                          }))
+                        }
+                        placeholder="Enter pet name"
+                        className="w-full px-4 py-2.5 text-center text-base font-semibold bg-white border border-slate-200 rounded-2xl shadow-xs focus:outline-none focus:border-[#0d5c46]"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-slate-700 text-center">
+                        Type of pet
+                      </label>
+                      <AnimalTypeDropdown
+                        value={currentPet.species}
+                        onChange={(species) =>
+                          updateCurrentPet((p) => ({
+                            ...p,
+                            species,
+                          }))
+                        }
+                      />
+                    </div>
                   </div>
 
                   <motion.button
@@ -2521,7 +2615,7 @@ export default function App() {
                     whileTap={{ scale: 0.96 }}
                     whileHover={{ scale: 1.02 }}
                     transition={{ type: 'spring', stiffness: 420, damping: 22 }}
-                    disabled={!currentPet.name.trim()}
+                    disabled={!currentPet.name.trim() || !currentPet.species}
                     onClick={() => navigateToScreen('pet-cards', 1)}
                     className="w-full max-w-[260px] py-3 px-4 rounded-2xl bg-[#0d5c46] hover:bg-[#0a4836] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
                   >
@@ -2545,55 +2639,70 @@ export default function App() {
                 className="flex-1 flex flex-col justify-between p-6"
               >
                 <div className="space-y-3 overflow-y-auto pr-0.5">
-                  <div>
-                    <h1 className="text-lg font-bold text-slate-900">
-                      Pet cards
-                    </h1>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Saved only on this phone · Tap any field to edit
-                    </p>
+                  <div className="flex items-center gap-3">
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.92 }}
+                      onClick={openPhotoSourceMenu}
+                      title="Change pet photo"
+                      className="w-16 h-16 rounded-full bg-[#0d5c46] border-2 border-white shadow-sm flex flex-col items-center justify-center text-white overflow-hidden shrink-0 cursor-pointer"
+                    >
+                      {currentPet.photoUrl ? (
+                        <img
+                          src={currentPet.photoUrl}
+                          alt={currentPet.name || 'Pet'}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <>
+                          <Camera className="w-5 h-5 text-white" />
+                          <span className="text-[10px] mt-0.5">Photo</span>
+                        </>
+                      )}
+                    </motion.button>
+                    <div className="min-w-0">
+                      <h1 className="text-lg font-bold text-slate-900 truncate">
+                        {currentPet.name.trim() || 'Pet'}
+                        {currentPet.species ? ` (${currentPet.species})` : ''}
+                      </h1>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Saved only on this phone · Tap any field to edit
+                      </p>
+                    </div>
                   </div>
 
-                  {/* Active Pet Card Header — Photo, Name, Age, Breed, Weight + lbs/oz */}
+                  {/* Active Pet Card Header — Name, Age, Weight, Breed, Sex */}
                   <div className="p-3.5 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-2.5">
-                    <div className="flex items-center gap-3">
-                      <motion.button
-                        type="button"
-                        whileTap={{ scale: 0.92 }}
-                        onClick={openPhotoSourceMenu}
-                        title="Change pet photo"
-                        className="w-16 h-16 rounded-full bg-[#0d5c46] border-2 border-white shadow-sm flex flex-col items-center justify-center text-white overflow-hidden shrink-0 cursor-pointer"
-                      >
-                        {currentPet.photoUrl ? (
-                          <img
-                            src={currentPet.photoUrl}
-                            alt={currentPet.name || 'Pet'}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
+                    <div className="min-w-0 space-y-1.5">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <input
+                            type="text"
+                            enterKeyHint="done"
+                            value={currentPet.name}
+                            onChange={(e) =>
+                              updateCurrentPet((p) => ({
+                                ...p,
+                                name: filterNameInput(e.target.value),
+                              }))
+                            }
+                            placeholder="Pet name"
+                            className="w-full min-w-0 px-2.5 py-1 text-sm font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                           />
-                        ) : (
-                          <>
-                            <Camera className="w-5 h-5 text-white" />
-                            <span className="text-[10px] mt-0.5">Photo</span>
-                          </>
-                        )}
-                      </motion.button>
-
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <input
-                          type="text"
-                          enterKeyHint="done"
-                          value={currentPet.name}
-                          onChange={(e) =>
-                            updateCurrentPet((p) => ({
-                              ...p,
-                              name: filterNameInput(e.target.value),
-                            }))
-                          }
-                          placeholder="Pet name"
-                          className="w-full px-2.5 py-1 text-sm font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
-                        />
-                        <div className="grid grid-cols-[minmax(0,1.25fr)_minmax(0,1.05fr)_minmax(0,0.8fr)] gap-1">
+                          <AnimalTypeDropdown
+                            value={currentPet.species}
+                            onChange={(species) =>
+                              updateCurrentPet((p) => ({
+                                ...p,
+                                species,
+                              }))
+                            }
+                            buttonClassName="pl-2.5 pr-7 py-1 text-left text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg h-full"
+                            chevronClassName="w-3.5 h-3.5 right-2"
+                            menuClassName="rounded-lg py-1"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1">
                           <AgeInput
                             value={currentPet.age}
                             onChange={(age) =>
@@ -2603,21 +2712,9 @@ export default function App() {
                               }))
                             }
                             roundedClassName="rounded-md"
-                            inputClassName="px-1.5 py-1 text-[11px]"
-                            selectClassName="pl-1 pr-3.5 py-1 text-[10px]"
+                            selectClassName="pl-1.5 pr-4 py-1 text-[11px]"
                           />
-                          <BreedAutocompleteInput
-                            value={currentPet.breed}
-                            onChange={(breed) =>
-                              updateCurrentPet((p) => ({
-                                ...p,
-                                breed,
-                              }))
-                            }
-                            placeholder="Breed"
-                            className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
-                          />
-                          <div className="flex items-center bg-slate-50 border border-slate-200 rounded-md overflow-hidden focus-within:border-[#0d5c46]">
+                          <div className="flex flex-1 min-w-0 items-center bg-slate-50 border border-slate-200 rounded-md overflow-hidden focus-within:border-[#0d5c46]">
                             <input
                               type="text"
                               inputMode="decimal"
@@ -2637,32 +2734,31 @@ export default function App() {
                             </span>
                           </div>
                         </div>
+                        <BreedAutocompleteInput
+                          value={currentPet.breed}
+                          onChange={(breed) =>
+                            updateCurrentPet((p) => ({
+                              ...p,
+                              breed,
+                            }))
+                          }
+                          placeholder="Breed"
+                          className="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
+                        />
 
                         <div className="flex items-center justify-between pt-0.5">
-                          <select
+                          <SexStatusDropdown
                             value={currentPet.sexStatus}
-                            onChange={(e) =>
+                            onChange={(sexStatus) =>
                               updateCurrentPet((p) => ({
                                 ...p,
-                                sexStatus: e.target.value as SexStatus,
+                                sexStatus,
                               }))
                             }
-                            aria-label="Sex and spay/neuter status"
-                            className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus:outline-none focus:border-[#0d5c46] ${
-                              currentPet.sexStatus
-                                ? 'bg-[#0d5c46]/10 text-[#0d5c46] border-[#0d5c46]/30'
-                                : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'
-                            }`}
-                          >
-                            <option value="">Sex / Spay-Neuter</option>
-                            <option value="M-Neutered">M-Neutered</option>
-                            <option value="M-Intact">M-Intact</option>
-                            <option value="F-Spayed">F-Spayed</option>
-                            <option value="F-Intact">F-Intact</option>
-                          </select>
+                            buttonClassName="px-2.5 py-0.5 rounded-lg text-[11px]"
+                          />
                         </div>
                       </div>
-                    </div>
                   </div>
 
                   {/* Household slot switcher (synchronized 1-to-1 with The Paw) */}
@@ -3316,7 +3412,8 @@ export default function App() {
                   </div>
 
                   {/* 6. Vaccines & Reminders */}
-                  <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+                  {speciesNeedsVaccines(currentPet.species) && (
+                  <div className="rounded-2xl bg-white border border-slate-200">
                     <button
                       type="button"
                       onClick={() => toggleSection('vaccines')}
@@ -3338,11 +3435,15 @@ export default function App() {
                       {isSectionExpanded('vaccines') && (
                         <motion.div
                           key="vaccines-body"
-                          initial={{ height: 0, opacity: 0, y: -6 }}
-                          animate={{ height: 'auto', opacity: 1, y: 0 }}
-                          exit={{ height: 0, opacity: 0, y: -6 }}
+                          initial={{ height: 0, opacity: 0, y: -6, overflow: 'hidden' }}
+                          animate={{
+                            height: 'auto',
+                            opacity: 1,
+                            y: 0,
+                            transitionEnd: { overflow: 'visible' },
+                          }}
+                          exit={{ height: 0, opacity: 0, y: -6, overflow: 'hidden' }}
                           transition={dropdownSpringTransition}
-                          className="overflow-hidden"
                         >
                           <div
                             className="px-4 pb-3.5 space-y-2.5"
@@ -3362,12 +3463,10 @@ export default function App() {
                                     className="space-y-1 pb-2 border-b border-slate-100 last:border-0 last:pb-0"
                                   >
                                     <div className="flex items-center gap-1.5">
-                                      <input
-                                        type="text"
-                                        enterKeyHint="done"
+                                      <VaccineDropdown
                                         value={vax.name}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
+                                        species={currentPet.species}
+                                        onChange={(val) => {
                                           updateCurrentPet((p) => {
                                             const next = [...p.vaccines];
                                             next[idx] = {
@@ -3377,8 +3476,8 @@ export default function App() {
                                             return { ...p, vaccines: next };
                                           });
                                         }}
-                                        placeholder="Vaccine name"
-                                        className="flex-1 px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
+                                        placeholder="Select vaccine"
+                                        buttonClassName="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg"
                                       />
                                       <input
                                         type="date"
@@ -3454,6 +3553,7 @@ export default function App() {
                       )}
                     </AnimatePresence>
                   </div>
+                  )}
 
                   {/* Dedicated screens for Vet visit & Lost pet flyer */}
                   <div className="grid grid-cols-2 gap-2.5 pt-0.5">
@@ -3467,7 +3567,9 @@ export default function App() {
                         Vet visit
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5">
-                        Vaccines &amp; weight history
+                        {speciesNeedsVaccines(currentPet.species)
+                          ? 'Vaccines & weight history'
+                          : 'Weight history'}
                       </div>
                     </motion.button>
                     <motion.button
@@ -3565,6 +3667,7 @@ export default function App() {
                   </div>
 
                   {/* Vaccine Dates — editable in-place */}
+                  {speciesNeedsVaccines(currentPet.species) && (
                   <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <h2 className="text-xs font-semibold text-slate-900">
@@ -3604,20 +3707,18 @@ export default function App() {
                             className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5"
                           >
                             <div className="flex items-center gap-1.5">
-                              <input
-                                type="text"
-                                enterKeyHint="done"
+                              <VaccineDropdown
                                 value={v.name}
-                                onChange={(e) => {
-                                  const val = e.target.value;
+                                species={currentPet.species}
+                                onChange={(val) => {
                                   updateCurrentPet((p) => {
                                     const next = [...p.vaccines];
                                     next[idx] = { ...next[idx], name: val };
                                     return { ...p, vaccines: next };
                                   });
                                 }}
-                                placeholder="Vaccine name"
-                                className="flex-1 px-2 py-1 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
+                                placeholder="Select vaccine"
+                                buttonClassName="px-2 py-1 text-xs font-medium bg-white border border-slate-200 rounded-lg"
                               />
                               <button
                                 type="button"
@@ -3684,6 +3785,7 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                  )}
 
                   {/* Weight History — editable in-place in kg */}
                   <div className="p-3.5 rounded-2xl bg-white border border-slate-200 space-y-2.5">
@@ -3830,19 +3932,25 @@ export default function App() {
                       LOST PET
                     </div>
 
-                    <CrossStreetMapPicker
-                      value={currentPet.lastSeenLocation}
-                      lat={currentPet.lastSeenLat}
-                      lng={currentPet.lastSeenLng}
-                      onChange={({ locationText, lat, lng }) =>
-                        updateCurrentPet((p) => ({
-                          ...p,
-                          lastSeenLocation: locationText,
-                          lastSeenLat: lat,
-                          lastSeenLng: lng,
-                        }))
+                    <React.Suspense
+                      fallback={
+                        <div className="h-10 rounded-xl bg-slate-50 border border-slate-200 animate-pulse" />
                       }
-                    />
+                    >
+                      <CrossStreetMapPicker
+                        value={currentPet.lastSeenLocation}
+                        lat={currentPet.lastSeenLat}
+                        lng={currentPet.lastSeenLng}
+                        onChange={({ locationText, lat, lng }) =>
+                          updateCurrentPet((p) => ({
+                            ...p,
+                            lastSeenLocation: locationText,
+                            lastSeenLat: lat,
+                            lastSeenLng: lng,
+                          }))
+                        }
+                      />
+                    </React.Suspense>
 
                     <motion.button
                       type="button"
@@ -3882,7 +3990,7 @@ export default function App() {
                         placeholder="Pet name"
                         className="w-full px-2.5 py-1 text-center text-base font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
                       />
-                      <div className="grid grid-cols-[minmax(0,1.15fr)_minmax(0,1.05fr)_minmax(0,0.8fr)] gap-1.5">
+                      <div className="flex items-center gap-1.5">
                         <AgeInput
                           value={currentPet.age}
                           onChange={(age) =>
@@ -3892,21 +4000,9 @@ export default function App() {
                             }))
                           }
                           roundedClassName="rounded-lg"
-                          inputClassName="px-2 py-1 text-center text-xs"
-                          selectClassName="pl-1 pr-4 py-1 text-[11px]"
+                          selectClassName="pl-2 pr-4 py-1 text-xs"
                         />
-                        <BreedAutocompleteInput
-                          value={currentPet.breed}
-                          onChange={(breed) =>
-                            updateCurrentPet((p) => ({
-                              ...p,
-                              breed,
-                            }))
-                          }
-                          placeholder="Breed"
-                          className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
-                        />
-                        <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-[#0d5c46]">
+                        <div className="flex flex-1 min-w-0 items-center bg-slate-50 border border-slate-200 rounded-lg overflow-hidden focus-within:border-[#0d5c46]">
                           <input
                             type="text"
                             inputMode="decimal"
@@ -3926,29 +4022,30 @@ export default function App() {
                           </span>
                         </div>
                       </div>
+                      <BreedAutocompleteInput
+                        value={currentPet.breed}
+                        onChange={(breed) =>
+                          updateCurrentPet((p) => ({
+                            ...p,
+                            breed,
+                          }))
+                        }
+                        placeholder="Breed"
+                        className="px-2 py-1 text-center text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-[#0d5c46]"
+                      />
 
                       <div className="flex justify-center pt-0.5">
-                        <select
+                        <SexStatusDropdown
                           value={currentPet.sexStatus}
-                          onChange={(e) =>
+                          onChange={(sexStatus) =>
                             updateCurrentPet((p) => ({
                               ...p,
-                              sexStatus: e.target.value as SexStatus,
+                              sexStatus,
                             }))
                           }
-                          aria-label="Sex and spay/neuter status"
-                          className={`px-3 py-0.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer focus:outline-none focus:border-[#0d5c46] ${
-                            currentPet.sexStatus
-                              ? 'bg-[#0d5c46]/10 text-[#0d5c46] border-[#0d5c46]/30'
-                              : 'bg-slate-50 text-slate-500 border-slate-200'
-                          }`}
-                        >
-                          <option value="">Sex / Spay-Neuter</option>
-                          <option value="M-Neutered">M-Neutered</option>
-                          <option value="M-Intact">M-Intact</option>
-                          <option value="F-Spayed">F-Spayed</option>
-                          <option value="F-Intact">F-Intact</option>
-                        </select>
+                          align="center"
+                          buttonClassName="px-3 py-0.5 rounded-lg text-[11px]"
+                        />
                       </div>
                     </div>
 
@@ -4100,7 +4197,15 @@ export default function App() {
                             label: 'Vaccine records attached',
                           },
                         ] as const
-                      ).map((row) => (
+                      )
+                        .filter(
+                          (row) =>
+                            row.key !== 'vaccines' ||
+                            activeSharedPets.some((p) =>
+                              speciesNeedsVaccines(p.species)
+                            )
+                        )
+                        .map((row) => (
                         <label
                           key={row.key}
                           className="flex items-center justify-between px-3.5 py-2.5 text-xs text-slate-800 cursor-pointer"
@@ -4414,15 +4519,18 @@ export default function App() {
                             {isExpanded && (
                               <motion.div
                                 key="expanded-sitter-card"
-                                initial={{ height: 0, opacity: 0 }}
-                                animate={{ height: 'auto', opacity: 1 }}
-                                exit={{ height: 0, opacity: 0 }}
+                                initial={{ height: 0, opacity: 0, overflow: 'hidden' }}
+                                animate={{
+                                  height: 'auto',
+                                  opacity: 1,
+                                  transitionEnd: { overflow: 'visible' },
+                                }}
+                                exit={{ height: 0, opacity: 0, overflow: 'hidden' }}
                                 transition={{
                                   type: 'spring',
                                   stiffness: 320,
                                   damping: 28,
                                 }}
-                                className="overflow-hidden"
                               >
                                 <div className="px-4 pb-4 pt-2 border-t border-slate-100 space-y-3">
                                   {isEditable && (
@@ -4439,7 +4547,7 @@ export default function App() {
                                         placeholder="Pet name"
                                         className="w-full px-2 py-1 text-xs font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-[#0d5c46]"
                                       />
-                                      <div className="grid grid-cols-[minmax(0,1.25fr)_minmax(0,1.05fr)_minmax(0,0.8fr)] gap-1">
+                                      <div className="flex items-center gap-1">
                                         <AgeInput
                                           value={pet.age}
                                           onChange={(age) =>
@@ -4449,21 +4557,9 @@ export default function App() {
                                             }))
                                           }
                                           roundedClassName="rounded"
-                                          inputClassName="px-1.5 py-0.5 text-[11px] text-slate-600"
-                                          selectClassName="pl-1 pr-3.5 py-0.5 text-[10px]"
+                                          selectClassName="pl-1.5 pr-4 py-0.5 text-[11px] text-slate-600"
                                         />
-                                        <BreedAutocompleteInput
-                                          value={pet.breed}
-                                          onChange={(breed) =>
-                                            updatePetBySlot(slotIdx, (p) => ({
-                                              ...p,
-                                              breed,
-                                            }))
-                                          }
-                                          placeholder="Breed"
-                                          className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#0d5c46]"
-                                        />
-                                        <div className="flex items-center bg-slate-50 border border-slate-200 rounded overflow-hidden focus-within:border-[#0d5c46]">
+                                        <div className="flex flex-1 min-w-0 items-center bg-slate-50 border border-slate-200 rounded overflow-hidden focus-within:border-[#0d5c46]">
                                           <input
                                             type="text"
                                             inputMode="decimal"
@@ -4485,29 +4581,28 @@ export default function App() {
                                           </span>
                                         </div>
                                       </div>
+                                      <BreedAutocompleteInput
+                                        value={pet.breed}
+                                        onChange={(breed) =>
+                                          updatePetBySlot(slotIdx, (p) => ({
+                                            ...p,
+                                            breed,
+                                          }))
+                                        }
+                                        placeholder="Breed"
+                                        className="px-1.5 py-0.5 text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#0d5c46]"
+                                      />
                                       <div className="flex items-center justify-between pt-0.5">
-                                        <select
+                                        <SexStatusDropdown
                                           value={pet.sexStatus}
-                                          onChange={(e) =>
+                                          onChange={(sexStatus) =>
                                             updatePetBySlot(slotIdx, (p) => ({
                                               ...p,
-                                              sexStatus: e.target
-                                                .value as SexStatus,
+                                              sexStatus,
                                             }))
                                           }
-                                          aria-label="Sex and spay/neuter status"
-                                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer focus:outline-none focus:border-[#0d5c46] ${
-                                            pet.sexStatus
-                                              ? 'bg-[#0d5c46]/10 text-[#0d5c46] border-[#0d5c46]/30'
-                                              : 'bg-slate-50 text-slate-500 border-slate-200'
-                                          }`}
-                                        >
-                                          <option value="">Sex / Spay-Neuter</option>
-                                          <option value="M-Neutered">M-Neutered</option>
-                                          <option value="M-Intact">M-Intact</option>
-                                          <option value="F-Spayed">F-Spayed</option>
-                                          <option value="F-Intact">F-Intact</option>
-                                        </select>
+                                          buttonClassName="px-2 py-0.5 rounded-md text-[10px]"
+                                        />
                                       </div>
                                     </div>
                                   )}
@@ -4810,7 +4905,8 @@ export default function App() {
                                       </div>
                                     )}
 
-                                    {activeIncluded.vaccines && (
+                                    {activeIncluded.vaccines &&
+                                      speciesNeedsVaccines(pet.species) && (
                                       <div className="pt-1 border-t border-slate-100 space-y-1.5">
                                         <div className="flex items-center justify-between">
                                           <span className="font-bold text-slate-900">
@@ -4849,11 +4945,10 @@ export default function App() {
                                                 key={v.id}
                                                 className="flex items-center gap-1"
                                               >
-                                                <input
-                                                  type="text"
+                                                <VaccineDropdown
                                                   value={v.name}
-                                                  onChange={(e) => {
-                                                    const val = e.target.value;
+                                                  species={pet.species}
+                                                  onChange={(val) => {
                                                     updatePetBySlot(
                                                       slotIdx,
                                                       (p) => {
@@ -4871,8 +4966,8 @@ export default function App() {
                                                       }
                                                     );
                                                   }}
-                                                  placeholder="Vaccine"
-                                                  className="flex-1 px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded"
+                                                  placeholder="Select vaccine"
+                                                  buttonClassName="px-2 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded"
                                                 />
                                                 <input
                                                   type="date"

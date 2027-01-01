@@ -63,12 +63,23 @@ service cloud.firestore {
         && inc.vaccines is bool;
     }
 
+    function isValidVaccineItem(v) {
+      return v is map
+        && v.keys().hasAll(['id', 'name', 'dateGiven', 'expiresAt'])
+        && v.keys().hasOnly(['id', 'name', 'dateGiven', 'expiresAt'])
+        && v.id is string && v.id.size() <= 80
+        && v.name is string && v.name.size() <= 120
+        && v.dateGiven is string && v.dateGiven.size() <= 40
+        && v.expiresAt is string && v.expiresAt.size() <= 40;
+    }
+
     function isValidPetItem(p) {
       return p is map
         && p.keys().hasAll(['slotIndex', 'name'])
         && p.keys().hasOnly([
           'slotIndex',
           'name',
+          'species',
           'age',
           'breed',
           'sexStatus',
@@ -99,6 +110,7 @@ service cloud.firestore {
         && p.slotIndex < 10
         && p.name is string
         && p.name.size() <= 100
+        && (!('species' in p) || (p.species is string && p.species.size() <= 40))
         && (!('age' in p) || (p.age is string && p.age.size() <= 60))
         && (!('breed' in p) || (p.breed is string && p.breed.size() <= 100))
         && (!('sexStatus' in p) || (p.sexStatus is string && p.sexStatus.size() <= 20))
@@ -121,8 +133,16 @@ service cloud.firestore {
         && (!('vetPhone' in p) || (p.vetPhone is string && p.vetPhone.size() <= 60))
         && (!('erHospital' in p) || (p.erHospital is string && p.erHospital.size() <= 200))
         && (!('emergencyAuth' in p) || (p.emergencyAuth is string && p.emergencyAuth.size() <= 2000))
-        && (!('vaccines' in p) || (p.vaccines is list && p.vaccines.size() <= 50))
+        && (!('vaccines' in p) || (
+          p.vaccines is list
+          && p.vaccines.size() <= 50
+          && (p.vaccines.size() == 0 || (isValidVaccineItem(p.vaccines[0]) && isValidVaccineItem(p.vaccines[p.vaccines.size() - 1])))
+        ))
         && (!('weightHistory' in p) || (p.weightHistory is list && p.weightHistory.size() <= 50));
+    }
+
+    function isValidPetAt(pets, idx) {
+      return pets.size() <= idx || isValidPetItem(pets[idx]);
     }
 
     function isValidSnapshot(snap, revoked) {
@@ -134,7 +154,20 @@ service cloud.firestore {
         && snap.pets.size() <= 10
         && (
           (revoked == true && snap.pets.size() == 0)
-          || (revoked == false && snap.pets.size() >= 1 && isValidPetItem(snap.pets[0]))
+          || (
+            revoked == false
+            && snap.pets.size() >= 1
+            && isValidPetAt(snap.pets, 0)
+            && isValidPetAt(snap.pets, 1)
+            && isValidPetAt(snap.pets, 2)
+            && isValidPetAt(snap.pets, 3)
+            && isValidPetAt(snap.pets, 4)
+            && isValidPetAt(snap.pets, 5)
+            && isValidPetAt(snap.pets, 6)
+            && isValidPetAt(snap.pets, 7)
+            && isValidPetAt(snap.pets, 8)
+            && isValidPetAt(snap.pets, 9)
+          )
         );
     }
 

@@ -4,7 +4,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
-  getFirestore,
+  initializeFirestore,
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
@@ -17,7 +17,11 @@ import {
 } from './types';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  { experimentalAutoDetectLongPolling: true },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(app);
 
 export enum OperationType {
@@ -122,6 +126,7 @@ function buildFilteredSnapshotForCloud(raw: SharedSnapshot): SharedSnapshot {
     return {
       slotIndex: clean.slotIndex,
       name: clean.name,
+      species: clean.species,
       age: clean.age,
       breed: clean.breed,
       sexStatus: clean.sexStatus,
